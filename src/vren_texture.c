@@ -177,7 +177,11 @@ void vrenTextureApplyParams(VrenTextureObj *t) {
 
     sceGxmTextureSetUAddrMode(&t->gxm_tex, u_mode);
     sceGxmTextureSetVAddrMode(&t->gxm_tex, v_mode);
-    memset(g_vren.cur_frag_tex, 0, sizeof(g_vren.cur_frag_tex));
+    for (uint32_t u = 0; u < VREN_MAX_TEX_UNITS; ++u) {
+        if (g_vren.cur_frag_tex[u] == &t->gxm_tex) {
+            g_vren.cur_frag_tex[u] = NULL;
+        }
+    }
 }
 
 void vrenTextureReapplyAllParams(void) {
@@ -337,6 +341,7 @@ void glDeleteTextures(GLsizei n, const GLuint *textures) {
         if (g_vren.textures[id].data) {
             vrenDeferredFree(g_vren.textures[id].data);
         }
+        vrenFboNotifyTexChanged(id, true);
         for (uint32_t u = 0; u < VREN_MAX_TEX_UNITS; ++u) {
             if (g_vren.st.bound_tex[u] == id) g_vren.st.bound_tex[u] = 0;
         }
@@ -357,10 +362,22 @@ void glTexParameteri(GLenum target, GLenum pname, GLint param) {
     if (!t) return;
 
     switch (pname) {
-        case GL_TEXTURE_MIN_FILTER: t->min_filter = param; break;
-        case GL_TEXTURE_MAG_FILTER: t->mag_filter = param; break;
-        case GL_TEXTURE_WRAP_S:     t->wrap_s     = param; break;
-        case GL_TEXTURE_WRAP_T:     t->wrap_t     = param; break;
+        case GL_TEXTURE_MIN_FILTER:
+            if (t->min_filter == param) return;
+            t->min_filter = param;
+            break;
+        case GL_TEXTURE_MAG_FILTER:
+            if (t->mag_filter == param) return;
+            t->mag_filter = param;
+            break;
+        case GL_TEXTURE_WRAP_S:
+            if (t->wrap_s == param) return;
+            t->wrap_s = param;
+            break;
+        case GL_TEXTURE_WRAP_T:
+            if (t->wrap_t == param) return;
+            t->wrap_t = param;
+            break;
         default: return;
     }
     if (t->valid) {
@@ -731,6 +748,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     t->valid             = true;
     g_vren.frame_tex_uploads++;
 
+    vrenFboNotifyTexChanged(g_vren.st.bound_tex[g_vren.st.active_tex_unit], false);
     vrenTextureApplyParams(t);
 }
 
@@ -760,18 +778,32 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
         uint32_t src_row = (uint32_t)width * (rgb24 ? 3u : bpp);
         uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
         /* Full-texture dynamic update on a single-level 8-px aligned POT texture: demote once to
-         * linear layout so this and future dynamic updates skip CPU Morton swizzling completely. */
+         * linear layout into a fresh GPU buffer (defer-freeing the old swizzled buffer so in-flight
+         * draws in the same frame cannot sample linear bytes as Morton-swizzled). */
         if (!t->is_fbo_target && t->mip_count <= 1u && !rgb24 && xoffset == 0 && yoffset == 0 &&
             (uint32_t)width == t->width && (uint32_t)height == t->height &&
-            (t->width & 7u) == 0u && (bpp == 2u || bpp == 4u) &&
-            sceGxmTextureInitLinear(&t->gxm_tex, t->data, t->gxm_fmt, t->width, t->height, 0) == 0) {
-            t->is_swizzled       = false;
-            t->is_linear_strided = false;
-            t->stride_px         = t->width;
-            vrenTextureApplyParams(t);
-            memset(g_vren.cur_frag_tex, 0, sizeof(g_vren.cur_frag_tex));
-            copyRowsToTex((uint8_t *)t->data, t->width * bpp, (const uint8_t *)pixels,
-                          (uint32_t)width, (uint32_t)height, bpp, false, align);
+            (t->width & 7u) == 0u && (bpp == 2u || bpp == 4u)) {
+            uint32_t lin_bytes = t->width * t->height * bpp;
+            if (lin_bytes < 64u) lin_bytes = 64u;
+            void *new_mem = vrenAllocAligned(lin_bytes, 64u, VREN_MEM_VRAM);
+            if (!new_mem) new_mem = vrenAllocAligned(lin_bytes, 64u, VREN_MEM_RAM);
+            SceGxmTexture new_tex;
+            if (new_mem && sceGxmTextureInitLinear(&new_tex, new_mem, t->gxm_fmt, t->width, t->height, 0) == 0) {
+                copyRowsToTex((uint8_t *)new_mem, t->width * bpp, (const uint8_t *)pixels,
+                              (uint32_t)width, (uint32_t)height, bpp, false, align);
+                vrenDeferredFree(t->data);
+                t->data              = new_mem;
+                t->alloc_bytes       = lin_bytes;
+                t->gxm_tex           = new_tex;
+                t->is_swizzled       = false;
+                t->is_linear_strided = false;
+                t->stride_px         = t->width;
+                vrenTextureApplyParams(t);
+            } else {
+                if (new_mem) vrenFree(new_mem);
+                if (bpp == 2u) swizzleBlock4x4_16((uint8_t *)t->data, (const uint8_t *)pixels, t->width, t->height, src_pitch);
+                else           swizzleBlock4x4_32((uint8_t *)t->data, (const uint8_t *)pixels, t->width, t->height, src_pitch);
+            }
         } else if (!rgb24 && xoffset == 0 && yoffset == 0 &&
             (uint32_t)width == t->width && (uint32_t)height == t->height &&
             t->width >= 4u && t->height >= 4u && (bpp == 2u || bpp == 4u)) {
@@ -789,6 +821,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
         copyRowsToTex(dst, dst_stride, (const uint8_t *)pixels,
                       (uint32_t)width, (uint32_t)height, bpp, rgb24, (uint32_t)g_vren.st.unpack_align);
     }
+    __sync_synchronize();
 }
 
 static uint32_t nextPow2(uint32_t v) {
@@ -997,7 +1030,9 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
     t->is_linear_strided = false;
     t->is_swizzled       = pot; /* Only POT swizzled textures support REPEAT/MIRROR on SGX543 */
     t->valid             = true;
+    g_vren.frame_tex_uploads++;
 
+    vrenFboNotifyTexChanged(g_vren.st.bound_tex[g_vren.st.active_tex_unit], false);
     vrenTextureApplyParams(t);
 }
 

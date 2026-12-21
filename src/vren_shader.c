@@ -391,41 +391,70 @@ static void freeProgramUniforms(VrenProgramObj *p) {
     p->sampler_count = 0;
 }
 
-static void releaseProgramVariants(VrenProgramObj *p) {
+static void releaseProgramVariants(VrenProgramObj *p, bool defer) {
     if (!g_vren.patcher) return;
     for (int i = 0; i < VREN_MAX_VP_CACHE; ++i) {
         if (p->vp_cache[i].valid && p->vp_cache[i].program) {
-            sceGxmShaderPatcherReleaseVertexProgram(g_vren.patcher, p->vp_cache[i].program);
+            SceGxmVertexProgram *vp = p->vp_cache[i].program;
+            if (g_vren.cur_vp == vp)    g_vren.cur_vp = NULL;
+            if (g_vren.cached_vp == vp) { g_vren.cached_vp = NULL; g_vren.cached_vp_valid = false; }
+            if (defer) vrenDeferredReleaseVP(vp);
+            else       sceGxmShaderPatcherReleaseVertexProgram(g_vren.patcher, vp);
         }
         p->vp_cache[i].valid   = false;
         p->vp_cache[i].program = NULL;
     }
     for (int i = 0; i < VREN_MAX_FP_CACHE; ++i) {
         if (p->fp_cache[i].valid && p->fp_cache[i].program) {
-            sceGxmShaderPatcherReleaseFragmentProgram(g_vren.patcher, p->fp_cache[i].program);
+            SceGxmFragmentProgram *fp = p->fp_cache[i].program;
+            if (g_vren.cur_fp == fp)    g_vren.cur_fp = NULL;
+            if (g_vren.cached_fp == fp) g_vren.cached_fp = NULL;
+            if (defer) vrenDeferredReleaseFP(fp);
+            else       sceGxmShaderPatcherReleaseFragmentProgram(g_vren.patcher, fp);
         }
         p->fp_cache[i].valid   = false;
         p->fp_cache[i].program = NULL;
     }
 }
 
+static bool isShaderAttached(GLuint shader) {
+    for (int i = 1; i < VREN_MAX_PROGRAMS; ++i) {
+        if (g_vren.programs[i].used &&
+            (g_vren.programs[i].vs_id == shader || g_vren.programs[i].fs_id == shader)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void destroyShaderSlot(GLuint shader, bool defer) {
+    if (shader == 0 || shader >= VREN_MAX_SHADERS) return;
+    VrenShaderObj *s = &g_vren.shaders[shader];
+    if (!s->used) return;
+    if (s->patcher_id && g_vren.patcher) {
+        if (defer) vrenDeferredUnregisterShader(s->patcher_id);
+        else       sceGxmShaderPatcherUnregisterProgram(g_vren.patcher, s->patcher_id);
+    }
+    if (s->gxp_data) {
+        if (defer) vrenDeferredHeapFree(s->gxp_data);
+        else       free(s->gxp_data);
+    }
+    free(s->source);
+    memset(s, 0, sizeof(*s));
+}
+
 void vrenShaderDestroyAll(void) {
     for (int i = 1; i < VREN_MAX_PROGRAMS; ++i) {
         if (g_vren.programs[i].used) {
-            releaseProgramVariants(&g_vren.programs[i]);
+            releaseProgramVariants(&g_vren.programs[i], false);
             freeProgramUniforms(&g_vren.programs[i]);
             g_vren.programs[i].used = false;
         }
     }
     for (int i = 1; i < VREN_MAX_SHADERS; ++i) {
-        VrenShaderObj *s = &g_vren.shaders[i];
-        if (!s->used) continue;
-        if (s->patcher_id && g_vren.patcher) {
-            sceGxmShaderPatcherUnregisterProgram(g_vren.patcher, s->patcher_id);
+        if (g_vren.shaders[i].used) {
+            destroyShaderSlot((GLuint)i, false);
         }
-        free(s->gxp_data);
-        free(s->source);
-        memset(s, 0, sizeof(*s));
     }
     if (g_vren.clear_vtx_gpu) { vrenFree(g_vren.clear_vtx_gpu); g_vren.clear_vtx_gpu = NULL; }
     if (g_vren.clear_idx_gpu) { vrenFree(g_vren.clear_idx_gpu); g_vren.clear_idx_gpu = NULL; }
@@ -460,19 +489,12 @@ void glDeleteShader(GLuint shader) {
     if (shader == 0 || shader >= VREN_MAX_SHADERS) return;
     VrenShaderObj *s = &g_vren.shaders[shader];
     if (!s->used) return;
-    /* Keep GXP registered if still attached to an active program */
-    for (int i = 1; i < VREN_MAX_PROGRAMS; ++i) {
-        if (g_vren.programs[i].used &&
-            (g_vren.programs[i].vs_id == shader || g_vren.programs[i].fs_id == shader)) {
-            return;
-        }
+    /* GLES2 spec: defer deletion until detached from all programs */
+    if (isShaderAttached(shader)) {
+        s->delete_pending = true;
+        return;
     }
-    if (s->patcher_id && g_vren.patcher) {
-        sceGxmShaderPatcherUnregisterProgram(g_vren.patcher, s->patcher_id);
-    }
-    free(s->gxp_data);
-    free(s->source);
-    memset(s, 0, sizeof(*s));
+    destroyShaderSlot(shader, true);
 }
 
 void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length) {
@@ -516,10 +538,13 @@ void glShaderBinary(GLsizei n, const GLuint *shaders, GLenum binaryformat, const
         if (id == 0 || id >= VREN_MAX_SHADERS || !g_vren.shaders[id].used) continue;
         VrenShaderObj *s = &g_vren.shaders[id];
         if (s->patcher_id && g_vren.patcher) {
-            sceGxmShaderPatcherUnregisterProgram(g_vren.patcher, s->patcher_id);
+            vrenDeferredUnregisterShader(s->patcher_id);
             s->patcher_id = NULL;
         }
-        free(s->gxp_data);
+        if (s->gxp_data) {
+            vrenDeferredHeapFree(s->gxp_data);
+            s->gxp_data = NULL;
+        }
         s->gxp_data = memalign(16, (size_t)length);
         if (!s->gxp_data) continue;
         memcpy(s->gxp_data, binary, (size_t)length);
@@ -539,11 +564,13 @@ void glCompileShader(GLuint shader) {
     VrenShaderObj *s = &g_vren.shaders[shader];
     s->compiled = false;
     if (s->patcher_id && g_vren.patcher) {
-        sceGxmShaderPatcherUnregisterProgram(g_vren.patcher, s->patcher_id);
+        vrenDeferredUnregisterShader(s->patcher_id);
         s->patcher_id = NULL;
     }
-    free(s->gxp_data);
-    s->gxp_data = NULL;
+    if (s->gxp_data) {
+        vrenDeferredHeapFree(s->gxp_data);
+        s->gxp_data = NULL;
+    }
     s->gxp_size = 0;
 
     if (!vrenCompileCgToGxp(s->source, s->source_len, s->type,
@@ -602,11 +629,22 @@ GLuint glCreateProgram(void) {
 void glDeleteProgram(GLuint program) {
     if (program == 0 || program >= VREN_MAX_PROGRAMS || !g_vren.programs[program].used) return;
     if (g_vren.st.active_program == program) g_vren.st.active_program = 0;
-    releaseProgramVariants(&g_vren.programs[program]);
+    GLuint vs_id = g_vren.programs[program].vs_id;
+    GLuint fs_id = g_vren.programs[program].fs_id;
+    releaseProgramVariants(&g_vren.programs[program], true);
     freeProgramUniforms(&g_vren.programs[program]);
-    g_vren.programs[program].used = false;
+    g_vren.programs[program].vs_id  = 0;
+    g_vren.programs[program].fs_id  = 0;
+    g_vren.programs[program].linked = false;
+    g_vren.programs[program].used   = false;
     g_vren.cached_vp_valid = false;
     g_vren.cached_fp       = NULL;
+    if (vs_id != 0 && vs_id < VREN_MAX_SHADERS && g_vren.shaders[vs_id].delete_pending && !isShaderAttached(vs_id)) {
+        destroyShaderSlot(vs_id, true);
+    }
+    if (fs_id != 0 && fs_id < VREN_MAX_SHADERS && g_vren.shaders[fs_id].delete_pending && !isShaderAttached(fs_id)) {
+        destroyShaderSlot(fs_id, true);
+    }
 }
 
 void glAttachShader(GLuint program, GLuint shader) {
@@ -665,7 +703,7 @@ void glLinkProgram(GLuint program) {
     if (program == 0 || program >= VREN_MAX_PROGRAMS || !g_vren.programs[program].used) return;
     VrenProgramObj *p = &g_vren.programs[program];
     p->linked = false;
-    releaseProgramVariants(p);
+    releaseProgramVariants(p, true);
     freeProgramUniforms(p);
 
     if (p->vs_id == 0 || p->fs_id == 0 ||
@@ -737,8 +775,10 @@ void glLinkProgram(GLuint program) {
         }
     }
 
-    p->last_vp_idx = 0;
-    p->last_fp_idx = 0;
+    p->last_vp_idx   = 0;
+    p->last_fp_idx   = 0;
+    p->next_vp_evict = 0;
+    p->next_fp_evict = 0;
 
     /* Pre-reflect vertex shader attributes once at link time for fast per-draw submission */
     p->reflected_attr_count = 0;

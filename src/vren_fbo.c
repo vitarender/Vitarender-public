@@ -8,10 +8,14 @@
  * and SceGxmDepthStencilSurface.
  */
 
-static void releaseFboResources(VrenFramebufferObj *f) {
+static void releaseFboResources(VrenFramebufferObj *f, bool defer) {
     if (f->rt) {
-        sceGxmFinish(g_vren.gxm_ctx);
-        sceGxmDestroyRenderTarget(f->rt);
+        if (defer) {
+            vrenDeferredDestroyRT(f->rt);
+        } else {
+            sceGxmFinish(g_vren.gxm_ctx);
+            sceGxmDestroyRenderTarget(f->rt);
+        }
         f->rt = NULL;
     }
     f->rt_valid = false;
@@ -21,7 +25,7 @@ static void releaseFboResources(VrenFramebufferObj *f) {
 void vrenFboDestroyAll(void) {
     for (int i = 1; i < VREN_MAX_FBOS; ++i) {
         if (g_vren.fbos[i].used) {
-            releaseFboResources(&g_vren.fbos[i]);
+            releaseFboResources(&g_vren.fbos[i], false);
             memset(&g_vren.fbos[i], 0, sizeof(VrenFramebufferObj));
         }
     }
@@ -38,6 +42,37 @@ void vrenFboInvalidateAll(void) {
         if (g_vren.fbos[i].used) {
             g_vren.fbos[i].dirty = true;
         }
+    }
+}
+
+void vrenFboNotifyTexChanged(GLuint tex_id, bool deleted) {
+    if (tex_id == 0) return;
+    for (int i = 1; i < VREN_MAX_FBOS; ++i) {
+        VrenFramebufferObj *f = &g_vren.fbos[i];
+        if (!f->used || f->color_tex != tex_id) continue;
+        if (g_vren.in_scene && g_vren.scene_fbo == (GLuint)i) {
+            vrenGxmEndCurrentScene();
+        }
+        if (deleted) {
+            f->color_tex = 0;
+            f->rt_valid  = false;
+        }
+        f->dirty = true;
+    }
+}
+
+void vrenFboNotifyRboChanged(GLuint rbo_id, bool deleted) {
+    if (rbo_id == 0) return;
+    for (int i = 1; i < VREN_MAX_FBOS; ++i) {
+        VrenFramebufferObj *f = &g_vren.fbos[i];
+        if (!f->used || f->depth_rbo != rbo_id) continue;
+        if (g_vren.in_scene && g_vren.scene_fbo == (GLuint)i) {
+            vrenGxmEndCurrentScene();
+        }
+        if (deleted) {
+            f->depth_rbo = 0;
+        }
+        f->dirty = true;
     }
 }
 
@@ -133,8 +168,7 @@ bool vrenFboEnsureReady(VrenFramebufferObj *f) {
     bool rt_created = (!f->rt || f->width != tex->width || f->height != tex->height || f->msaa_mode != want_msaa);
     if (rt_created) {
         if (f->rt) {
-            sceGxmFinish(g_vren.gxm_ctx);
-            sceGxmDestroyRenderTarget(f->rt);
+            vrenDeferredDestroyRT(f->rt);
             f->rt = NULL;
         }
         SceGxmRenderTargetParams rtp;
@@ -210,6 +244,7 @@ void glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers) {
         if (g_vren.rbos[id].data) {
             vrenDeferredFree(g_vren.rbos[id].data);
         }
+        vrenFboNotifyRboChanged(id, true);
         if (g_vren.st.bound_rbo == id) g_vren.st.bound_rbo = 0;
         memset(&g_vren.rbos[id], 0, sizeof(VrenRenderbufferObj));
     }
@@ -269,6 +304,7 @@ void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, 
     rb->clear_on_next_load = true;
     rb->stencil_written    = false;
     rb->valid              = true;
+    vrenFboNotifyRboChanged(id, false);
 }
 
 /* --- Framebuffer API --- */
@@ -299,7 +335,7 @@ void glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers) {
             g_vren.st.bound_fbo = 0;
             g_vren.st.dirty_mask = VREN_DIRTY_ALL;
         }
-        releaseFboResources(&g_vren.fbos[id]);
+        releaseFboResources(&g_vren.fbos[id], true);
         memset(&g_vren.fbos[id], 0, sizeof(VrenFramebufferObj));
     }
 }

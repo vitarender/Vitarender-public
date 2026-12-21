@@ -1,23 +1,38 @@
 #include "vren_internal.h"
 
+#include <psp2/kernel/threadmgr.h>
 #include <stdlib.h>
 #include <string.h>
 
 /*
- * Independent GPU memory manager for VitaRender:
- * - Off-pool CPU metadata (doubly-linked free-list with block splitting & coalescing)
+ * GPU memory manager for VitaRender:
+ * - Off-pool CPU metadata with 24-bin segregated free lists + O(1) bitmask lookup
+ * - Slab-recycled block descriptors (zero malloc/free churn during gameplay)
  * - Open-addressing pointer lookup table for O(1) vrenFree / vrenDeferredFree
- * - Per-frame lock-free bump scratch ring in GPU-mapped uncached LPDDR
- * - Frame-delayed garbage collector safe for multi-buffered SceGxm queues
+ * - Recursive LwMutex thread safety across allocator and deferred GC
+ * - Per-frame bump scratch ring in GPU-mapped uncached LPDDR
+ * - Typed frame-delayed garbage collector for GPU buffers, patched programs,
+ *   registered shaders, and render targets safe for multi-buffered SceGxm queues
  */
+
+#define VREN_NUM_FREE_BINS 24u
+#define VREN_BLK_SLAB_CAP  256u
 
 typedef struct VrenMemBlock {
     uint32_t offset;
     uint32_t size;
     bool     used;
+    uint8_t  bin;
     struct VrenMemBlock *prev;
     struct VrenMemBlock *next;
+    struct VrenMemBlock *free_prev;
+    struct VrenMemBlock *free_next;
 } VrenMemBlock;
+
+typedef struct VrenBlockSlab {
+    struct VrenBlockSlab *next;
+    VrenMemBlock          nodes[VREN_BLK_SLAB_CAP];
+} VrenBlockSlab;
 
 typedef struct VrenPoolState {
     SceUID       uid;
@@ -30,7 +45,8 @@ typedef struct VrenPoolState {
     bool         is_usse_v;
     bool         is_usse_f;
     VrenMemBlock *head;
-    VrenMemBlock *free_hint;
+    VrenMemBlock *free_bins[VREN_NUM_FREE_BINS];
+    uint32_t      free_bitmap;
 } VrenPoolState;
 
 /* Pointer -> (pool, block) hash table */
@@ -38,20 +54,103 @@ typedef struct VrenPoolState {
 #define VREN_PTR_MAP_MASK (VREN_PTR_MAP_CAP - 1u)
 
 typedef struct VrenPtrEntry {
-    uintptr_t    key;       /* 0 = empty, 1 = tombstone */
+    uintptr_t    key;       /* 0 = empty */
     VrenMemBlock *block;
     uint8_t      pool_id;
 } VrenPtrEntry;
 
+typedef enum VrenGcKind {
+    VREN_GC_MEM   = 0,
+    VREN_GC_VP    = 1,
+    VREN_GC_FP    = 2,
+    VREN_GC_UNREG = 3,
+    VREN_GC_HEAP  = 4,
+    VREN_GC_RT    = 5
+} VrenGcKind;
+
+typedef struct VrenGcItem {
+    void    *ptr;
+    uint8_t  kind;
+} VrenGcItem;
+
 /* Deferred GC queue per frame slot */
 typedef struct VrenGcSlot {
-    void    **items;
-    uint32_t  count;
-    uint32_t  cap;
+    VrenGcItem *items;
+    uint32_t    count;
+    uint32_t    cap;
 } VrenGcSlot;
 
 static VrenPoolState g_pools[VREN_MEM_POOL_COUNT];
 static VrenPtrEntry  g_ptr_map[VREN_PTR_MAP_CAP];
+
+/* Slab pool for VrenMemBlock descriptors */
+static VrenBlockSlab *g_blk_slabs    = NULL;
+static VrenMemBlock  *g_blk_freelist = NULL;
+
+/* Lightweight recursive mutex protecting pool metadata and GC queues */
+static SceKernelLwMutexWork g_mem_mtx;
+static bool                 g_mem_mtx_ready = false;
+
+static inline void memLock(void) {
+    if (g_mem_mtx_ready) sceKernelLockLwMutex(&g_mem_mtx, 1, NULL);
+}
+
+static inline void memUnlock(void) {
+    if (g_mem_mtx_ready) sceKernelUnlockLwMutex(&g_mem_mtx, 1);
+}
+
+static VrenMemBlock *allocBlockNode(void) {
+    if (!g_blk_freelist) {
+        VrenBlockSlab *slab = (VrenBlockSlab *)calloc(1, sizeof(VrenBlockSlab));
+        if (!slab) return NULL;
+        slab->next  = g_blk_slabs;
+        g_blk_slabs = slab;
+        for (uint32_t i = 0; i < VREN_BLK_SLAB_CAP - 1u; ++i) {
+            slab->nodes[i].free_next = &slab->nodes[i + 1u];
+        }
+        slab->nodes[VREN_BLK_SLAB_CAP - 1u].free_next = NULL;
+        g_blk_freelist = &slab->nodes[0];
+    }
+    VrenMemBlock *blk = g_blk_freelist;
+    g_blk_freelist = blk->free_next;
+    memset(blk, 0, sizeof(*blk));
+    return blk;
+}
+
+static void freeBlockNode(VrenMemBlock *blk) {
+    if (!blk) return;
+    blk->free_next = g_blk_freelist;
+    g_blk_freelist = blk;
+}
+
+static inline uint32_t sizeToBin(uint32_t size) {
+    uint32_t s = size >> 4;
+    if (s <= 1u) return 0u;
+    uint32_t bin = 31u - (uint32_t)__builtin_clz(s);
+    return (bin >= VREN_NUM_FREE_BINS) ? (VREN_NUM_FREE_BINS - 1u) : bin;
+}
+
+static inline void freeListInsert(VrenPoolState *p, VrenMemBlock *blk) {
+    uint32_t b = sizeToBin(blk->size);
+    blk->bin       = (uint8_t)b;
+    blk->free_prev = NULL;
+    blk->free_next = p->free_bins[b];
+    if (p->free_bins[b]) p->free_bins[b]->free_prev = blk;
+    p->free_bins[b] = blk;
+    p->free_bitmap |= (1u << b);
+}
+
+static inline void freeListRemove(VrenPoolState *p, VrenMemBlock *blk) {
+    uint32_t b = blk->bin;
+    if (blk->free_prev) blk->free_prev->free_next = blk->free_next;
+    else                p->free_bins[b]           = blk->free_next;
+    if (blk->free_next) blk->free_next->free_prev = blk->free_prev;
+    blk->free_prev = NULL;
+    blk->free_next = NULL;
+    if (!p->free_bins[b]) {
+        p->free_bitmap &= ~(1u << b);
+    }
+}
 
 /* Scratch ring state */
 static SceUID   g_scratch_uid        = -1;
@@ -154,8 +253,11 @@ static bool initPool(VrenMemPool id, const char *name, SceKernelMemBlockType mty
         return false;
     }
 
-    VrenMemBlock *root = (VrenMemBlock *)calloc(1, sizeof(VrenMemBlock));
+    VrenMemBlock *root = allocBlockNode();
     if (!root) {
+        if (map_v_usse)      sceGxmUnmapVertexUsseMemory(base);
+        else if (map_f_usse) sceGxmUnmapFragmentUsseMemory(base);
+        else                 sceGxmUnmapMemory(base);
         sceKernelFreeMemBlock(uid);
         return false;
     }
@@ -163,11 +265,11 @@ static bool initPool(VrenMemPool id, const char *name, SceKernelMemBlockType mty
     root->size   = size;
     root->used   = false;
 
-    p->uid       = uid;
-    p->base      = (uint8_t *)base;
-    p->size      = size;
-    p->head      = root;
-    p->free_hint = root;
+    p->uid  = uid;
+    p->base = (uint8_t *)base;
+    p->size = size;
+    p->head = root;
+    freeListInsert(p, root);
 
     vrenLog("mem: pool %-12s base=%p size=%u KiB%s",
            name, base, size / 1024u,
@@ -180,7 +282,7 @@ static void destroyPool(VrenMemPool id) {
     VrenMemBlock *blk = p->head;
     while (blk) {
         VrenMemBlock *nxt = blk->next;
-        free(blk);
+        freeBlockNode(blk);
         blk = nxt;
     }
     if (p->base) {
@@ -199,6 +301,14 @@ bool vrenMemInit(const VrenConfig *cfg) {
     memset(g_pools, 0, sizeof(g_pools));
     memset(g_ptr_map, 0, sizeof(g_ptr_map));
     memset(g_gc_slots, 0, sizeof(g_gc_slots));
+    g_blk_slabs    = NULL;
+    g_blk_freelist = NULL;
+
+    if (!g_mem_mtx_ready) {
+        if (sceKernelCreateLwMutex(&g_mem_mtx, "vren_mem", SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0, NULL) >= 0) {
+            g_mem_mtx_ready = true;
+        }
+    }
 
     SceKernelFreeMemorySizeInfo free_info;
     memset(&free_info, 0, sizeof(free_info));
@@ -292,6 +402,18 @@ void vrenMemShutdown(void) {
     for (int i = VREN_MEM_POOL_COUNT - 1; i >= 0; --i) {
         destroyPool((VrenMemPool)i);
     }
+
+    while (g_blk_slabs) {
+        VrenBlockSlab *nxt = g_blk_slabs->next;
+        free(g_blk_slabs);
+        g_blk_slabs = nxt;
+    }
+    g_blk_freelist = NULL;
+
+    if (g_mem_mtx_ready) {
+        sceKernelDeleteLwMutex(&g_mem_mtx);
+        g_mem_mtx_ready = false;
+    }
 }
 
 void vrenMemGetUsseBase(VrenMemPool pool, void **base, uint32_t *size, unsigned int *offset) {
@@ -304,71 +426,97 @@ void vrenMemGetUsseBase(VrenMemPool pool, void **base, uint32_t *size, unsigned 
 void *vrenAllocAligned(uint32_t size, uint32_t alignment, VrenMemPool pool) {
     if (size == 0 || pool >= VREN_MEM_POOL_COUNT) return NULL;
     if (alignment < 16u) alignment = 16u;
+    if (size > 0xFFFFFFF0u) return NULL;
     size = VREN_ALIGN_UP(size, 16u);
 
+    memLock();
     VrenPoolState *p = &g_pools[pool];
-    if (!p->base) return NULL;
-
-    VrenMemBlock *start = p->free_hint ? p->free_hint : p->head;
-    VrenMemBlock *blk   = start;
-    bool wrapped = false;
-    while (blk) {
-        if (!blk->used) {
-            uint32_t aligned_off = VREN_ALIGN_UP(blk->offset, alignment);
-            uint32_t pad = aligned_off - blk->offset;
-            if (blk->size >= pad + size) {
-                /* Split leading alignment padding if non-zero */
-                if (pad > 0) {
-                    VrenMemBlock *pre = (VrenMemBlock *)calloc(1, sizeof(VrenMemBlock));
-                    if (!pre) return NULL;
-                    pre->offset = blk->offset;
-                    pre->size   = pad;
-                    pre->used   = false;
-                    pre->prev   = blk->prev;
-                    pre->next   = blk;
-                    if (blk->prev) blk->prev->next = pre;
-                    else           p->head         = pre;
-                    blk->prev   = pre;
-                    blk->offset = aligned_off;
-                    blk->size  -= pad;
-                }
-
-                /* Split trailing remainder if large enough */
-                if (blk->size > size) {
-                    VrenMemBlock *rem = (VrenMemBlock *)calloc(1, sizeof(VrenMemBlock));
-                    if (!rem) return NULL;
-                    rem->offset = blk->offset + size;
-                    rem->size   = blk->size - size;
-                    rem->used   = false;
-                    rem->prev   = blk;
-                    rem->next   = blk->next;
-                    if (blk->next) blk->next->prev = rem;
-                    blk->next = rem;
-                    blk->size = size;
-                }
-
-                blk->used = true;
-                p->free_hint = blk->next ? blk->next : p->head;
-                p->used_bytes += blk->size;
-                if (p->used_bytes > p->peak_bytes) p->peak_bytes = p->used_bytes;
-                p->alloc_count++;
-
-                void *ptr = p->base + blk->offset;
-                ptrMapInsert(ptr, (uint8_t)pool, blk);
-                return ptr;
-            }
-        }
-        blk = blk->next;
-        if (!blk && !wrapped && start != p->head) {
-            blk     = p->head;
-            wrapped = true;
-        }
-        if (wrapped && blk == start) break;
+    if (!p->base) {
+        memUnlock();
+        return NULL;
     }
 
-    vrenLog("mem: OOM in pool %d (req=%u align=%u free=%u)",
-           (int)pool, size, alignment, p->size - p->used_bytes);
-    return NULL;
+    uint32_t min_bin = sizeToBin(size);
+    uint32_t mask    = p->free_bitmap & (~0u << min_bin);
+    VrenMemBlock *chosen = NULL;
+    uint32_t chosen_aligned_off = 0;
+    uint32_t chosen_pad         = 0;
+
+    while (mask != 0u) {
+        uint32_t b = (uint32_t)__builtin_ctz(mask);
+        for (VrenMemBlock *blk = p->free_bins[b]; blk; blk = blk->free_next) {
+            uint32_t aligned_off = VREN_ALIGN_UP(blk->offset, alignment);
+            if (aligned_off < blk->offset) continue; /* uint32 wrap guard */
+            uint32_t pad = aligned_off - blk->offset;
+            if (pad <= blk->size && (blk->size - pad) >= size) {
+                chosen             = blk;
+                chosen_aligned_off = aligned_off;
+                chosen_pad         = pad;
+                break;
+            }
+        }
+        if (chosen) break;
+        mask &= mask - 1u;
+    }
+
+    if (!chosen) {
+        uint32_t free_b = p->size - p->used_bytes;
+        (void)free_b;
+        memUnlock();
+        vrenLog("mem: OOM in pool %d (req=%u align=%u free=%u)",
+               (int)pool, size, alignment, free_b);
+        return NULL;
+    }
+
+    VrenMemBlock *blk = chosen;
+    freeListRemove(p, blk);
+
+    /* Split leading alignment padding if non-zero */
+    if (chosen_pad > 0u) {
+        VrenMemBlock *pre = allocBlockNode();
+        if (!pre) {
+            freeListInsert(p, blk);
+            memUnlock();
+            return NULL;
+        }
+        pre->offset = blk->offset;
+        pre->size   = chosen_pad;
+        pre->used   = false;
+        pre->prev   = blk->prev;
+        pre->next   = blk;
+        if (blk->prev) blk->prev->next = pre;
+        else           p->head         = pre;
+        blk->prev   = pre;
+        blk->offset = chosen_aligned_off;
+        blk->size  -= chosen_pad;
+        freeListInsert(p, pre);
+    }
+
+    /* Split trailing remainder if non-zero */
+    if (blk->size > size) {
+        VrenMemBlock *rem = allocBlockNode();
+        if (rem) {
+            rem->offset = blk->offset + size;
+            rem->size   = blk->size - size;
+            rem->used   = false;
+            rem->prev   = blk;
+            rem->next   = blk->next;
+            if (blk->next) blk->next->prev = rem;
+            blk->next = rem;
+            blk->size = size;
+            freeListInsert(p, rem);
+        }
+    }
+
+    blk->used = true;
+    p->used_bytes += blk->size;
+    if (p->used_bytes > p->peak_bytes) p->peak_bytes = p->used_bytes;
+    p->alloc_count++;
+
+    void *ptr = p->base + blk->offset;
+    ptrMapInsert(ptr, (uint8_t)pool, blk);
+    memUnlock();
+    return ptr;
 }
 
 void *vrenAlloc(uint32_t size, VrenMemPool pool) {
@@ -377,14 +525,19 @@ void *vrenAlloc(uint32_t size, VrenMemPool pool) {
 
 void vrenFree(void *ptr) {
     if (!ptr) return;
+    memLock();
     uint8_t pool_id = 0;
     VrenMemBlock *blk = NULL;
     if (!ptrMapRemove(ptr, &pool_id, &blk) || !blk) {
+        memUnlock();
         return;
     }
 
     VrenPoolState *p = &g_pools[pool_id];
-    if (!blk->used) return;
+    if (!blk->used) {
+        memUnlock();
+        return;
+    }
 
     blk->used = false;
     p->used_bytes -= blk->size;
@@ -393,65 +546,138 @@ void vrenFree(void *ptr) {
     /* Coalesce with next free block */
     if (blk->next && !blk->next->used) {
         VrenMemBlock *nxt = blk->next;
-        if (p->free_hint == nxt) p->free_hint = blk;
+        freeListRemove(p, nxt);
         blk->size += nxt->size;
         blk->next  = nxt->next;
         if (nxt->next) nxt->next->prev = blk;
-        free(nxt);
+        freeBlockNode(nxt);
     }
 
     /* Coalesce with previous free block */
     if (blk->prev && !blk->prev->used) {
         VrenMemBlock *prv = blk->prev;
-        if (p->free_hint == blk) p->free_hint = prv;
+        freeListRemove(p, prv);
         prv->size += blk->size;
         prv->next  = blk->next;
         if (blk->next) blk->next->prev = prv;
-        free(blk);
+        freeBlockNode(blk);
         blk = prv;
     }
-    p->free_hint = blk;
+
+    freeListInsert(p, blk);
+    memUnlock();
 }
 
-void vrenDeferredFree(void *ptr) {
+static void executeGcItem(const VrenGcItem *it) {
+    if (!it->ptr) return;
+    switch ((VrenGcKind)it->kind) {
+        case VREN_GC_MEM:
+            vrenFree(it->ptr);
+            break;
+        case VREN_GC_VP:
+            if (g_vren.patcher) {
+                sceGxmShaderPatcherReleaseVertexProgram(g_vren.patcher, (SceGxmVertexProgram *)it->ptr);
+            }
+            break;
+        case VREN_GC_FP:
+            if (g_vren.patcher) {
+                sceGxmShaderPatcherReleaseFragmentProgram(g_vren.patcher, (SceGxmFragmentProgram *)it->ptr);
+            }
+            break;
+        case VREN_GC_UNREG:
+            if (g_vren.patcher) {
+                sceGxmShaderPatcherUnregisterProgram(g_vren.patcher, (SceGxmShaderPatcherId)it->ptr);
+            }
+            break;
+        case VREN_GC_HEAP:
+            free(it->ptr);
+            break;
+        case VREN_GC_RT:
+            sceGxmDestroyRenderTarget((SceGxmRenderTarget *)it->ptr);
+            break;
+        default:
+            break;
+    }
+}
+
+static void enqueueDeferred(void *ptr, VrenGcKind kind) {
     if (!ptr) return;
+    memLock();
     VrenGcSlot *slot = &g_gc_slots[g_gc_cur_slot];
     if (slot->count >= slot->cap) {
         uint32_t new_cap = slot->cap ? (slot->cap * 2u) : 64u;
-        void **new_items = (void **)realloc(slot->items, new_cap * sizeof(void *));
+        VrenGcItem *new_items = (VrenGcItem *)realloc(slot->items, new_cap * sizeof(VrenGcItem));
         if (!new_items) {
-            vrenFree(ptr);
+            /* Fallback: sync GPU if not inside a scene so immediate release cannot UAF */
+            memUnlock();
+            if (g_vren.gxm_ctx && !g_vren.in_scene) sceGxmFinish(g_vren.gxm_ctx);
+            VrenGcItem imm = { ptr, (uint8_t)kind };
+            executeGcItem(&imm);
             return;
         }
         slot->items = new_items;
         slot->cap   = new_cap;
     }
-    slot->items[slot->count++] = ptr;
+    slot->items[slot->count].ptr  = ptr;
+    slot->items[slot->count].kind = (uint8_t)kind;
+    slot->count++;
+    memUnlock();
+}
+
+void vrenDeferredFree(void *ptr) {
+    enqueueDeferred(ptr, VREN_GC_MEM);
+}
+
+void vrenDeferredReleaseVP(SceGxmVertexProgram *vp) {
+    enqueueDeferred((void *)vp, VREN_GC_VP);
+}
+
+void vrenDeferredReleaseFP(SceGxmFragmentProgram *fp) {
+    enqueueDeferred((void *)fp, VREN_GC_FP);
+}
+
+void vrenDeferredUnregisterShader(SceGxmShaderPatcherId id) {
+    enqueueDeferred((void *)id, VREN_GC_UNREG);
+}
+
+void vrenDeferredHeapFree(void *ptr) {
+    enqueueDeferred(ptr, VREN_GC_HEAP);
+}
+
+void vrenDeferredDestroyRT(SceGxmRenderTarget *rt) {
+    enqueueDeferred((void *)rt, VREN_GC_RT);
 }
 
 void vrenGcTick(uint64_t frame_index) {
+    memLock();
     g_gc_cur_slot = (uint32_t)(frame_index % VREN_GC_RING_SLOTS);
     VrenGcSlot *slot = &g_gc_slots[g_gc_cur_slot];
-    for (uint32_t i = 0; i < slot->count; ++i) {
-        vrenFree(slot->items[i]);
+    uint32_t n = slot->count;
+    for (uint32_t i = 0; i < n; ++i) {
+        executeGcItem(&slot->items[i]);
     }
     slot->count = 0;
+    memUnlock();
 }
 
 void vrenGcFlushAll(void) {
+    memLock();
     for (uint32_t s = 0; s < VREN_GC_RING_SLOTS; ++s) {
         for (uint32_t i = 0; i < g_gc_slots[s].count; ++i) {
-            vrenFree(g_gc_slots[s].items[i]);
+            executeGcItem(&g_gc_slots[s].items[i]);
         }
         g_gc_slots[s].count = 0;
     }
+    memUnlock();
 }
 
 uint32_t vrenGcPendingCount(void) {
+    memLock();
     uint32_t total = 0;
     for (uint32_t s = 0; s < VREN_GC_RING_SLOTS; ++s) {
         total += g_gc_slots[s].count;
     }
+    memUnlock();
     return total;
 }
 
@@ -465,7 +691,7 @@ void *vrenAllocScratch(uint32_t size, uint32_t alignment) {
     if (!g_scratch_base || size == 0) return NULL;
     if (alignment < 4u) alignment = 4u;
     uint32_t off = VREN_ALIGN_UP(g_scratch_cur_offset, alignment);
-    if (off + size > g_scratch_per_frame) {
+    if (off < g_scratch_cur_offset || off > g_scratch_per_frame || size > g_scratch_per_frame - off) {
         vrenLog("mem: scratch ring overflow (used=%u req=%u cap=%u)",
                g_scratch_cur_offset, size, g_scratch_per_frame);
         return NULL;
@@ -489,17 +715,22 @@ uint32_t vrenMemTotal(VrenMemPool pool) {
 
 uint32_t vrenMemFree(VrenMemPool pool) {
     if (pool >= VREN_MEM_POOL_COUNT) return 0;
-    return g_pools[pool].size - g_pools[pool].used_bytes;
+    memLock();
+    uint32_t f = g_pools[pool].size - g_pools[pool].used_bytes;
+    memUnlock();
+    return f;
 }
 
 void vrenGetMemStats(VrenMemPool pool, VrenMemStats *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (pool >= VREN_MEM_POOL_COUNT) return;
+    memLock();
     VrenPoolState *p = &g_pools[pool];
     out->total_bytes     = p->size;
     out->used_bytes      = p->used_bytes;
     out->free_bytes      = p->size - p->used_bytes;
     out->peak_used_bytes = p->peak_bytes;
     out->alloc_count     = p->alloc_count;
+    memUnlock();
 }

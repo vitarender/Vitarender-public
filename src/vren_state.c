@@ -680,6 +680,7 @@ void vrenBufferDataExternal(uint32_t target, void *gpu_ptr, uint32_t size) {
     b->data     = gpu_ptr;
     b->size     = size;
     b->external = true;
+    if (!gpu_ptr) g_vren.cached_vp_valid = false;
 }
 
 void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid *data) {
@@ -705,11 +706,20 @@ static inline void writeShadowUniform(VrenProgramObj *p, VrenUniformSlot *u,
 {
     uint8_t *shadow = u->is_vertex ? p->v_ubuf_shadow : p->f_ubuf_shadow;
     if (!shadow) return;
+    bool already_dirty = u->is_vertex ? p->v_ubuf_dirty : p->f_ubuf_dirty;
     if (u->direct_f32) {
         uint8_t *dst = shadow + u->byte_offset + comp_offset * 4u;
         if (float_count == 4u) {
-            vst1q_u32((uint32_t *)dst, vld1q_u32((const uint32_t *)src));
+            uint32x4_t sv = vld1q_u32((const uint32_t *)src);
+            if (!already_dirty) {
+                uint32x4_t dv = vld1q_u32((const uint32_t *)dst);
+                uint32x4_t diff = veorq_u32(sv, dv);
+                uint32x2_t folded = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
+                if ((vget_lane_u32(folded, 0) | vget_lane_u32(folded, 1)) == 0u) return;
+            }
+            vst1q_u32((uint32_t *)dst, sv);
         } else if (float_count == 16u) {
+            if (!already_dirty && memcmp(dst, src, 64u) == 0) return;
             uint32x4_t q0 = vld1q_u32((const uint32_t *)src + 0);
             uint32x4_t q1 = vld1q_u32((const uint32_t *)src + 4);
             uint32x4_t q2 = vld1q_u32((const uint32_t *)src + 8);
@@ -719,9 +729,18 @@ static inline void writeShadowUniform(VrenProgramObj *p, VrenUniformSlot *u,
             vst1q_u32((uint32_t *)dst +  8, q2);
             vst1q_u32((uint32_t *)dst + 12, q3);
         } else if (float_count == 1u) {
-            *(float *)dst = *src;
+            uint32_t sv;
+            memcpy(&sv, src, 4u);
+            if (!already_dirty) {
+                uint32_t dv;
+                memcpy(&dv, dst, 4u);
+                if (sv == dv) return;
+            }
+            memcpy(dst, &sv, 4u);
         } else {
-            memcpy(dst, src, float_count * 4u);
+            uint32_t bytes = float_count * 4u;
+            if (!already_dirty && memcmp(dst, src, bytes) == 0) return;
+            memcpy(dst, src, bytes);
         }
     } else {
         sceGxmSetUniformDataF(shadow, u->param, comp_offset, float_count, src);
@@ -919,12 +938,20 @@ static SceGxmVertexProgram *resolvePatchedVP(VrenProgramObj *prog,
         return NULL;
     }
 
-    int slot = 0;
+    int slot = -1;
     for (int i = 0; i < VREN_MAX_VP_CACHE; ++i) {
         if (!prog->vp_cache[i].valid) { slot = i; break; }
     }
+    if (slot < 0) {
+        slot = prog->next_vp_evict % VREN_MAX_VP_CACHE;
+        if (slot == prog->last_vp_idx) slot = (slot + 1) % VREN_MAX_VP_CACHE;
+        prog->next_vp_evict = (slot + 1) % VREN_MAX_VP_CACHE;
+    }
     if (prog->vp_cache[slot].valid && prog->vp_cache[slot].program) {
-        sceGxmShaderPatcherReleaseVertexProgram(g_vren.patcher, prog->vp_cache[slot].program);
+        SceGxmVertexProgram *old_vp = prog->vp_cache[slot].program;
+        if (g_vren.cur_vp == old_vp)    g_vren.cur_vp = NULL;
+        if (g_vren.cached_vp == old_vp) { g_vren.cached_vp = NULL; g_vren.cached_vp_valid = false; }
+        vrenDeferredReleaseVP(old_vp);
     }
     prog->vp_cache[slot].valid       = true;
     prog->vp_cache[slot].layout_hash = h;
@@ -978,12 +1005,20 @@ static SceGxmFragmentProgram *resolvePatchedFP(VrenProgramObj *prog, const SceGx
         return NULL;
     }
 
-    int slot = 0;
+    int slot = -1;
     for (int i = 0; i < VREN_MAX_FP_CACHE; ++i) {
         if (!prog->fp_cache[i].valid) { slot = i; break; }
     }
+    if (slot < 0) {
+        slot = prog->next_fp_evict % VREN_MAX_FP_CACHE;
+        if (slot == prog->last_fp_idx) slot = (slot + 1) % VREN_MAX_FP_CACHE;
+        prog->next_fp_evict = (slot + 1) % VREN_MAX_FP_CACHE;
+    }
     if (prog->fp_cache[slot].valid && prog->fp_cache[slot].program) {
-        sceGxmShaderPatcherReleaseFragmentProgram(g_vren.patcher, prog->fp_cache[slot].program);
+        SceGxmFragmentProgram *old_fp = prog->fp_cache[slot].program;
+        if (g_vren.cur_fp == old_fp)    g_vren.cur_fp = NULL;
+        if (g_vren.cached_fp == old_fp) g_vren.cached_fp = NULL;
+        vrenDeferredReleaseFP(old_fp);
     }
     prog->fp_cache[slot].valid     = true;
     prog->fp_cache[slot].blend_key = bkey;
@@ -1126,18 +1161,18 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
             if (as->vbo_id != 0 && as->vbo_id < VREN_MAX_BUFFERS && g_vren.buffers[as->vbo_id].data) {
                 uintptr_t raw_off = (uintptr_t)as->pointer;
                 int found_stream = -1;
-                if (raw_off < 256u) {
-                    for (uint32_t s = 0; s < stream_count; ++s) {
-                        if (stream_vbo[s] == as->vbo_id && streams[s].stride == stride) {
-                            found_stream = (int)s;
-                            break;
-                        }
+                for (uint32_t s = 0; s < stream_count; ++s) {
+                    if (stream_vbo[s] == as->vbo_id && streams[s].stride == stride &&
+                        raw_off >= stream_base_off[s] && (raw_off - stream_base_off[s]) < 256u) {
+                        found_stream = (int)s;
+                        break;
                     }
                 }
                 if (found_stream >= 0) {
                     attrs[attr_count].streamIndex = (uint16_t)found_stream;
-                    attrs[attr_count].offset      = (uint16_t)raw_off;
+                    attrs[attr_count].offset      = (uint16_t)(raw_off - stream_base_off[found_stream]);
                 } else {
+                    if (stream_count >= SCE_GXM_MAX_VERTEX_STREAMS) return;
                     uint32_t sidx = stream_count++;
                     streams[sidx].stride      = (uint16_t)stride;
                     streams[sidx].indexSource = (uint16_t)idx_src;
@@ -1171,6 +1206,7 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
                     attrs[attr_count].streamIndex = (uint16_t)found_stream;
                     attrs[attr_count].offset      = (uint16_t)(ptr_val - stream_cpu_base[found_stream]);
                 } else {
+                    if (stream_count >= SCE_GXM_MAX_VERTEX_STREAMS) return;
                     uint32_t bytes = client_count * stride;
                     void *staged = vrenAllocScratch(bytes, 16u);
                     if (!staged) return;
@@ -1315,7 +1351,8 @@ static uint32_t readDrawIndex(const void *src, GLenum type, uint32_t i) {
 }
 
 static void *stageLineIndices(GLenum mode, const void *src, GLenum type,
-                              uint32_t count, SceGxmIndexFormat fmt, uint32_t *out_count) {
+                              uint32_t count, SceGxmIndexFormat fmt,
+                              uint32_t *out_count, uint32_t *out_max_idx) {
     if (count < 2u) return NULL;
     uint32_t segs = mode == GL_LINE_LOOP ? count : count - 1u;
     uint32_t index_size = fmt == SCE_GXM_INDEX_FORMAT_U32 ? 4u : 2u;
@@ -1326,9 +1363,12 @@ static void *stageLineIndices(GLenum mode, const void *src, GLenum type,
     *out_count = segs * 2u;
     void *dst = vrenAllocScratch(*out_count * index_size, 4u);
     if (!dst) return NULL;
+    uint32_t max_i = 0u;
     for (uint32_t i = 0; i < segs; ++i) {
         uint32_t a = readDrawIndex(src, type, i);
         uint32_t b = readDrawIndex(src, type, i + 1u == count ? 0u : i + 1u);
+        if (a > max_i) max_i = a;
+        if (b > max_i) max_i = b;
         if (fmt == SCE_GXM_INDEX_FORMAT_U16) {
             ((uint16_t *)dst)[i * 2u] = (uint16_t)a;
             ((uint16_t *)dst)[i * 2u + 1u] = (uint16_t)b;
@@ -1337,6 +1377,7 @@ static void *stageLineIndices(GLenum mode, const void *src, GLenum type,
             ((uint32_t *)dst)[i * 2u + 1u] = b;
         }
     }
+    if (out_max_idx) *out_max_idx = max_i;
     return dst;
 }
 
@@ -1352,10 +1393,10 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (count == 0) return;
 
     if (mode == GL_LINE_STRIP || mode == GL_LINE_LOOP) {
-        SceGxmIndexFormat fmt = (uint32_t)count <= 65536u
+        SceGxmIndexFormat fmt = (uint32_t)count <= 65535u
                               ? SCE_GXM_INDEX_FORMAT_U16 : SCE_GXM_INDEX_FORMAT_U32;
         uint32_t lcnt;
-        void *idx = stageLineIndices(mode, NULL, GL_UNSIGNED_INT, (uint32_t)count, fmt, &lcnt);
+        void *idx = stageLineIndices(mode, NULL, GL_UNSIGNED_INT, (uint32_t)count, fmt, &lcnt, NULL);
         if (!idx) return;
         submitDraw(GL_LINES, fmt, idx, lcnt, (uint32_t)first, (uint32_t)count);
         return;
@@ -1393,7 +1434,11 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indic
     SceGxmIndexFormat fmt = (type == GL_UNSIGNED_INT) ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
     uint32_t idx_size = (fmt == SCE_GXM_INDEX_FORMAT_U32) ? 4u : 2u;
     const void *gpu_idx = NULL;
+    const void *scan_idx = NULL;
     uint32_t draw_count = (uint32_t)count;
+    uint32_t scan_count = (uint32_t)count;
+    uint32_t client_count = draw_count;
+    bool have_client_count = false;
     bool has_ibo = g_vren.st.bound_ibo != 0 && g_vren.st.bound_ibo < VREN_MAX_BUFFERS
                    && g_vren.buffers[g_vren.st.bound_ibo].data;
     const void *src_idx = has_ibo
@@ -1402,17 +1447,32 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indic
     if (!src_idx) return;
 
     if (mode == GL_LINE_STRIP || mode == GL_LINE_LOOP) {
-        gpu_idx = stageLineIndices(mode, src_idx, type, draw_count, fmt, &draw_count);
+        uint32_t max_i = 0u;
+        gpu_idx = stageLineIndices(mode, src_idx, type, draw_count, fmt, &draw_count, &max_i);
         if (!gpu_idx) return;
+        client_count = max_i + 1u;
+        have_client_count = true;
         mode = GL_LINES;
     } else if (type == GL_UNSIGNED_BYTE) {
+        if (draw_count > UINT32_MAX / sizeof(uint16_t)) {
+            g_vren.st.last_error = GL_OUT_OF_MEMORY;
+            return;
+        }
         uint16_t *staged = (uint16_t *)vrenAllocScratch(draw_count * sizeof(uint16_t), 4u);
         if (!staged) return;
-        for (uint32_t i = 0; i < draw_count; ++i)
-            staged[i] = ((const uint8_t *)src_idx)[i];
+        const uint8_t *s8 = (const uint8_t *)src_idx;
+        uint32_t max_i = 0u;
+        for (uint32_t i = 0; i < draw_count; ++i) {
+            uint8_t v = s8[i];
+            staged[i] = v;
+            if (v > max_i) max_i = v;
+        }
         gpu_idx = staged;
+        client_count = max_i + 1u;
+        have_client_count = true;
     } else if (has_ibo) {
-        gpu_idx = src_idx;
+        gpu_idx  = src_idx;
+        scan_idx = src_idx;
     } else {
         if (draw_count > UINT32_MAX / idx_size) {
             g_vren.st.last_error = GL_OUT_OF_MEMORY;
@@ -1421,21 +1481,21 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indic
         void *staged = vrenAllocScratch(draw_count * idx_size, 4u);
         if (!staged) return;
         memcpy(staged, src_idx, draw_count * idx_size);
-        gpu_idx = staged;
+        gpu_idx  = staged;
+        scan_idx = src_idx; /* Scan CPU-cached source instead of uncached scratch RAM */
     }
 
     /* O(1) check: only compute max_index when any enabled attribute uses client memory (vbo_id == 0) */
-    uint32_t client_count = draw_count;
-    if (g_vren.st.client_attr_mask != 0u) {
+    if (g_vren.st.client_attr_mask != 0u && !have_client_count && scan_idx) {
         uint32_t max_i = 0;
         if (fmt == SCE_GXM_INDEX_FORMAT_U16) {
-            const uint16_t *p16 = (const uint16_t *)gpu_idx;
-            for (uint32_t i = 0; i < draw_count; ++i) {
+            const uint16_t *p16 = (const uint16_t *)scan_idx;
+            for (uint32_t i = 0; i < scan_count; ++i) {
                 if (p16[i] > max_i) max_i = p16[i];
             }
         } else {
-            const uint32_t *p32 = (const uint32_t *)gpu_idx;
-            for (uint32_t i = 0; i < draw_count; ++i) {
+            const uint32_t *p32 = (const uint32_t *)scan_idx;
+            for (uint32_t i = 0; i < scan_count; ++i) {
                 if (p32[i] > max_i) max_i = p32[i];
             }
         }
@@ -1519,6 +1579,8 @@ void glClear(GLbitfield mask) {
     sceGxmSetBackPolygonMode(ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
     sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetBackDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthBias(ctx, 0, 0);
+    sceGxmSetBackDepthBias(ctx, 0, 0);
     sceGxmSetFrontDepthWriteEnable(ctx, need_quad_depth ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
     sceGxmSetBackDepthWriteEnable(ctx,  need_quad_depth ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
 

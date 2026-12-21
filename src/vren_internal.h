@@ -25,8 +25,8 @@
 #define VREN_MAX_ATTRIBS          16
 #define VREN_MAX_UNIFORMS         64
 #define VREN_MAX_SAMPLERS         16
-#define VREN_MAX_VP_CACHE         16
-#define VREN_MAX_FP_CACHE         32
+#define VREN_MAX_VP_CACHE         32
+#define VREN_MAX_FP_CACHE         64
 
 #define VREN_ALIGN_UP(v, a) (((v) + ((a) - 1u)) & ~((a) - 1u))
 
@@ -109,6 +109,7 @@ typedef struct VrenShaderObj {
     uint32_t              gxp_size;
     SceGxmShaderPatcherId patcher_id;
     bool                  compiled;
+    bool                  delete_pending;
     char                  info_log[512];
 } VrenShaderObj;
 
@@ -189,6 +190,8 @@ typedef struct VrenProgramObj {
     VrenPatchedFP        fp_cache[VREN_MAX_FP_CACHE];
     int                  last_vp_idx;
     int                  last_fp_idx;
+    int                  next_vp_evict;
+    int                  next_fp_evict;
     char                 info_log[512];
 } VrenProgramObj;
 
@@ -461,6 +464,11 @@ void vrenScratchBeginFrame(uint64_t frame_index);
 void vrenGcTick(uint64_t frame_index);
 void vrenGcFlushAll(void);
 uint32_t vrenGcPendingCount(void);
+void vrenDeferredReleaseVP(SceGxmVertexProgram *vp);
+void vrenDeferredReleaseFP(SceGxmFragmentProgram *fp);
+void vrenDeferredUnregisterShader(SceGxmShaderPatcherId id);
+void vrenDeferredHeapFree(void *ptr);
+void vrenDeferredDestroyRT(SceGxmRenderTarget *rt);
 
 bool vrenGxmInit(const VrenConfig *cfg);
 void vrenGxmShutdown(void);
@@ -483,6 +491,8 @@ bool vrenTexturePrepareForFbo(VrenTextureObj *t, uint32_t *out_stride_px);
 
 void vrenFboDestroyAll(void);
 void vrenFboInvalidateAll(void);
+void vrenFboNotifyTexChanged(GLuint tex_id, bool deleted);
+void vrenFboNotifyRboChanged(GLuint rbo_id, bool deleted);
 bool vrenFboEnsureReady(VrenFramebufferObj *fbo);
 
 void  vrenOverlayInit(void);

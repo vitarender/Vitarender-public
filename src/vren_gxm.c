@@ -167,7 +167,7 @@ bool vrenGxmInit(const VrenConfig *cfg) {
     rt_p.flags                = 0;
     rt_p.width                = (uint16_t)g_vren.fb_width;
     rt_p.height               = (uint16_t)g_vren.fb_height;
-    rt_p.scenesPerFrame       = 2;
+    rt_p.scenesPerFrame       = 4;
     rt_p.multisampleMode      = (uint16_t)msaa;
     rt_p.multisampleLocations = 0;
     rt_p.driverMemBlock       = (SceUID)-1;
@@ -358,7 +358,7 @@ bool vrenGxmApplyMsaaMode(VrenMsaaMode mode) {
     rt_p.flags                = 0;
     rt_p.width                = (uint16_t)g_vren.fb_width;
     rt_p.height               = (uint16_t)g_vren.fb_height;
-    rt_p.scenesPerFrame       = 2;
+    rt_p.scenesPerFrame       = 4;
     rt_p.multisampleMode      = (uint16_t)msaa;
     rt_p.multisampleLocations = 0;
     rt_p.driverMemBlock       = (SceUID)-1;
@@ -541,6 +541,9 @@ void vrenGxmShutdown(void) {
     sceGxmFinish(g_vren.gxm_ctx);
     sceGxmDisplayQueueFinish();
 
+    /* Flush any deferred VP/FP/RT/shader releases while patcher and GXM are still alive */
+    vrenGcFlushAll();
+
     vrenOverlayShutdown();
     vrenShaderDestroyAll();
     vrenFboDestroyAll();
@@ -712,8 +715,9 @@ void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
 
     sceGxmPadHeartbeat(&g_vren.fb_surface[g_vren.back_buf], g_vren.fb_sync[g_vren.back_buf]);
     sceGxmEndScene(g_vren.gxm_ctx, NULL, NULL);
-    g_vren.in_scene = false;
-    g_vren.st.bound_fbo = prev_fbo;
+    g_vren.in_scene      = false;
+    g_vren.drew_in_scene = false;
+    g_vren.st.bound_fbo  = prev_fbo;
 
     if (update_common_dialog) {
         SceCommonDialogUpdateParam up;
