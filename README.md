@@ -1,4 +1,7 @@
-> **All of this code was Cuckcoded. Use it at your own risk, and modify it according to your needs.**
+> [!CAUTION]
+> **Disclaimer:** The developer has no idea what they are doing. This project works for their own ports and is maintained purely for personal use — anyone is free to use it at their own risk and modify it however they want.
+>
+> **All of the code and architecture in this repository was designed and written by LLMs, and the vast majority of future updates will also be made by LLMs.** Whether you choose to use it is completely up to you *(honestly, you probably shouldn't)* — for serious projects, use an established, community-adopted alternative instead.
 
 <p align="center">
   <img src="vitarender.png" alt="VitaRender" width="600">
@@ -6,9 +9,19 @@
 
 # VitaRender
 
-An independent PlayStation Vita (`SceGxm` / PowerVR SGX543MP4+) graphics runtime and OpenGL ES 2.0 layer built directly over VitaSDK system stubs, with zero third-party wrapper or copyleft dependencies.
+A small PlayStation Vita (`SceGxm` / PowerVR SGX543MP4+) graphics runtime and OpenGL ES 2.0 subset built directly over VitaSDK system stubs (`SceGxm` and `SceShaccCg`).
 
 Released into the **public domain ([The Unlicense](LICENSE))**: use it in open-source, closed-source, personal, or commercial projects with no restrictions.
+
+---
+
+## Scope & Known Limitations
+
+VitaRender is a **focused OpenGL ES 2.0 + Cg subset** built around the specific needs of personal Vita ports — **not** a complete or fully conformant OpenGL ES 2.0 driver:
+
+- **Shaders are Cg / `.gxp` only:** Runtime compilation expects Sony Cg source (via `libshacccg.suprx`) or precompiled `.gxp` binaries (`glShaderBinary`). There is no GLSL parser or translator.
+- **Partial GLES 2.0 coverage:** Many APIs are intentionally omitted or simplified — including VAOs, cubemaps, floating-point/depth textures, multiple color attachments (MRT), `glStencilFuncSeparate`, `glCopyTexSubImage2D`, `glCompressedTexSubImage2D`, NPOT mipmaps, and OpenGL ES 1.1 fixed-function pipelines.
+- **Testing scope:** Behavior is verified primarily against the specific ports this runtime was built for; other engines or edge cases may hit missing entry points or spec differences.
 
 ---
 
@@ -17,7 +30,7 @@ Released into the **public domain ([The Unlicense](LICENSE))**: use it in open-s
 ### Core Graphics & `SceGxm` Runtime
 - **Direct `SceGxm` Lifecycle (`src/vren_gxm.c`):** Immediate context, configurable VDM/vertex/fragment/USSE ring buffers, double or triple buffered swapchain, tiled `S8D24` depth/stencil, display queue callback, `SceCommonDialog` integration, and multi-target FBO scene switching.
 - **Live Hardware Anti-Aliasing (`MSAA 1x / 2x / 4x`):** Runtime switchable hardware MSAA (`SCE_GXM_MULTISAMPLE_NONE`, `2X`, `4X`) with automatic color downscale resolve, hardware-accurate `1×2` / `2×2` depth-stencil sample layouts, automatic VRAM pool fallback, and per-MSAA patched fragment program caching.
-- **Off-Pool GPU Memory Manager (`src/vren_mem.c`):** CPU-side free-list allocator with alignment and coalescing across `CDRAM`, GPU-mapped uncached `LPDDR`, cached `LPDDR`, and `USSE` pools, plus a lock-free per-frame bump scratch ring (`vrenAllocScratch`) and frame-delayed garbage collector (`vrenDeferredFree`).
+- **Off-Pool GPU Memory Manager (`src/vren_mem.c`):** 24-bin segregated free-list allocator with slab-recycled metadata, `SceKernelLwMutex` thread safety, alignment and coalescing across `CDRAM`, GPU-mapped uncached `LPDDR`, cached `LPDDR`, and `USSE` pools, plus a per-frame bump scratch ring (`vrenAllocScratch`) and typed frame-delayed garbage collector (`vrenDeferredFree` / patched programs / shaders / render targets).
 - **Runtime Cg Compiler (`src/vren_shader.c`):** Direct wrapper over Sony's `SceShaccCg_stub` (`ur0:data/libshacccg.suprx`), precompiled `.gxp` loader (`glShaderBinary`), `SceGxmShaderPatcher` integration, dynamic uniform array & sampler reflection, and built-in fullscreen clear pipeline.
 - **Textures & Hardware Compression (`src/vren_texture.c`):** Linear, strided, and Morton-swizzled textures (`RGBA8`, `RGB8`, `RGB565`, `RGBA4444`, `RGBA5551`, `L8`, `A8`), hardware S3TC `DXT1`/`DXT3`/`DXT5` block-swizzled textures (`glCompressedTexImage2D` → `UBC1`/`UBC2`/`UBC3`, POT & NPOT), filtering overrides, and automatic VRAM → RAM spillover.
 - **Framebuffers & Renderbuffers (`src/vren_fbo.c`):** Offscreen `SceGxmRenderTarget` color attachments and tiled `S8D24` depth/stencil renderbuffers (`glFramebufferTexture2D`, `glFramebufferRenderbuffer`, `glCheckFramebufferStatus`, `glReadPixels`).
@@ -226,13 +239,19 @@ Planned improvements to broaden engine and game-port compatibility:
 - [x] **Persistent disk `.gxp` shader cache** (`ux0:data/vitarender/cache/`) to skip runtime Cg recompilation on repeat launches and eliminate shader-compile stutters.
 - [ ] **Extended texture helpers:** `glCompressedTexSubImage2D`, `glGetTexImage`, and `glCopyTexSubImage2D`.
 - [x] **Full mipmap support:** `glGenerateMipmap`, multi-level uploads (`level > 0`), and `GL_*_MIPMAP_*` sampler filtering.
-- [ ] **Dynamic loader & batching support:** `vrenGetProcAddress`, `glMultiDrawArrays`, `glDrawRangeElements`, `glBufferSubData`, and VAOs (`glGenVertexArrays` / `glBindVertexArray`).
+- [ ] **Dynamic loader & batching support:** `vrenGetProcAddress`, `glMultiDrawArrays`, `glDrawRangeElements`, and VAOs (`glGenVertexArrays` / `glBindVertexArray`).
 - [ ] **Optional OpenGL ES 1.1 Fixed-Function layer (`vren_ffp.c`):** Matrix stacks (`glMatrixMode`, `glPushMatrix`, `glLoadMatrixf`, `glOrthof`), legacy client pointers (`glVertexPointer`, `glTexCoordPointer`, `glColorPointer`, `glNormalPointer`), `glAlphaFunc`, `glTexEnv*`, `glFog*`, and `glLight*` backed by an internal Cg uber-shader.
 - [ ] **Native PowerVR & mobile compressed formats:** Hardware `PVRTC` (2bpp / 4bpp) and `ETC1` decoding.
 - [ ] **Optional lightweight GLSL ES 1.00 → Cg translator** for games/engines that supply raw GLSL shaders instead of Cg.
 - [x] **Optional MSAA on offscreen scene FBOs** (in addition to the main display backbuffer).
 - [ ] **Advanced texture targets:** Cubemaps (`GL_TEXTURE_CUBE_MAP`), floating-point textures (`RGBA16F`), and depth textures.
 - [ ] **Overlay QoL:** Configurable menu hotkey combo.
+
+---
+
+## Contributions
+
+Bug reports, pull requests, and real PS Vita hardware test feedback are always welcome.
 
 ---
 
