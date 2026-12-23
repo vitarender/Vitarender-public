@@ -201,6 +201,28 @@ SceGxmBlendInfo vrenStateBuildBlendInfo(void) {
     return bi;
 }
 
+static inline bool activeTargetHasDepthStencil(void) {
+    GLuint fid = g_vren.scene_fbo;
+    if (fid == 0) return true;
+    if (fid < VREN_MAX_FBOS && g_vren.fbos[fid].used) {
+        GLuint rbid = g_vren.fbos[fid].depth_rbo;
+        return (rbid != 0 && rbid < VREN_MAX_RBOS && g_vren.rbos[rbid].valid);
+    }
+    return false;
+}
+
+static inline bool isScissorTileAligned(int x0, int y0, int x1, int y1, uint32_t rt_w, uint32_t rt_h) {
+    uint32_t rx1 = (uint32_t)(x1 + 1);
+    uint32_t ry1 = (uint32_t)(y1 + 1);
+    return (((uint32_t)x0 & 31u) == 0u) &&
+           (((uint32_t)y0 & 31u) == 0u) &&
+           ((rx1 & 31u) == 0u || rx1 >= rt_w) &&
+           ((ry1 & 31u) == 0u || ry1 >= rt_h);
+}
+
+static bool emitScissorStencilMask(uint32_t rt_w, uint32_t rt_h, int x0, int y0, int x1, int y1);
+static bool clearScissorStencilBit(uint32_t rt_w, uint32_t rt_h);
+
 void vrenStateApplyToGxm(void) {
     VrenState *st = &g_vren.st;
     SceGxmContext *ctx = g_vren.gxm_ctx;
@@ -210,8 +232,95 @@ void vrenStateApplyToGxm(void) {
     uint32_t rt_w = g_vren.fb_width;
     uint32_t rt_h = g_vren.fb_height;
     bool is_fbo   = false;
-    if (dirty & (VREN_DIRTY_VIEWPORT | VREN_DIRTY_SCISSOR | VREN_DIRTY_CULL)) {
+    if (dirty & (VREN_DIRTY_VIEWPORT | VREN_DIRTY_SCISSOR | VREN_DIRTY_CULL | VREN_DIRTY_STENCIL)) {
         vrenGxmGetActiveTargetSize(&rt_w, &rt_h, &is_fbo);
+    }
+
+    /* Evaluate scissor first: unaligned scissor rects write bit 0x80 into the S8D24 stencil
+     * buffer for 1-pixel exact clipping while sceGxmSetRegionClip culls outer 32x32 tiles. */
+    if (dirty & (VREN_DIRTY_SCISSOR | VREN_DIRTY_STENCIL)) {
+        bool prev_mask_active  = g_vren.scissor_mask_active;
+        bool want_scissor_mask = false;
+        int  sc_x0 = 0, sc_y0 = 0, sc_x1 = -1, sc_y1 = -1;
+
+        bool stencil_compat = !st->stencil_test ||
+                              (st->stencil_func == GL_ALWAYS) ||
+                              (st->stencil_func == GL_EQUAL && st->stencil_sfail == GL_KEEP);
+
+        if (st->scissor_enabled) {
+            sc_x0 = st->sc_x;
+            sc_y0 = is_fbo ? st->sc_y : ((int)rt_h - (st->sc_y + st->sc_h));
+            sc_x1 = sc_x0 + st->sc_w - 1;
+            sc_y1 = sc_y0 + st->sc_h - 1;
+            if (sc_x0 < 0) sc_x0 = 0;
+            if (sc_y0 < 0) sc_y0 = 0;
+            if (sc_x1 >= (int)rt_w) sc_x1 = (int)rt_w - 1;
+            if (sc_y1 >= (int)rt_h) sc_y1 = (int)rt_h - 1;
+
+            if (sc_x1 < sc_x0 || sc_y1 < sc_y0) {
+                if (dirty & VREN_DIRTY_SCISSOR) {
+                    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_ALL, 0, 0, rt_w - 1u, rt_h - 1u);
+                }
+            } else {
+                if (dirty & VREN_DIRTY_SCISSOR) {
+                    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE,
+                                        (uint32_t)sc_x0, (uint32_t)sc_y0,
+                                        (uint32_t)sc_x1, (uint32_t)sc_y1);
+                }
+                if (stencil_compat &&
+                    activeTargetHasDepthStencil() &&
+                    !isScissorTileAligned(sc_x0, sc_y0, sc_x1, sc_y1, rt_w, rt_h)) {
+                    want_scissor_mask = true;
+                }
+            }
+        } else if (dirty & VREN_DIRTY_SCISSOR) {
+            sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, rt_w - 1u, rt_h - 1u);
+        }
+
+        if (want_scissor_mask) {
+            bool rect_changed = !g_vren.scissor_mask_valid ||
+                                g_vren.scissor_mask_rect[0] != sc_x0 ||
+                                g_vren.scissor_mask_rect[1] != sc_y0 ||
+                                g_vren.scissor_mask_rect[2] != sc_x1 ||
+                                g_vren.scissor_mask_rect[3] != sc_y1;
+            if (rect_changed) {
+                if (!(dirty & VREN_DIRTY_SCISSOR)) {
+                    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE,
+                                        (uint32_t)sc_x0, (uint32_t)sc_y0,
+                                        (uint32_t)sc_x1, (uint32_t)sc_y1);
+                }
+                if (emitScissorStencilMask(rt_w, rt_h, sc_x0, sc_y0, sc_x1, sc_y1)) {
+                    dirty |= VREN_DIRTY_VIEWPORT | VREN_DIRTY_DEPTH | VREN_DIRTY_CULL |
+                             VREN_DIRTY_POLY | VREN_DIRTY_BIAS | VREN_DIRTY_STENCIL;
+                    g_vren.scissor_mask_active = true;
+                } else {
+                    g_vren.scissor_mask_active = false;
+                }
+            } else {
+                g_vren.scissor_mask_active = true;
+            }
+        } else {
+            g_vren.scissor_mask_active = false;
+            if (st->stencil_test && g_vren.scissor_bit_dirty && activeTargetHasDepthStencil()) {
+                if (clearScissorStencilBit(rt_w, rt_h)) {
+                    dirty |= VREN_DIRTY_VIEWPORT | VREN_DIRTY_DEPTH | VREN_DIRTY_CULL |
+                             VREN_DIRTY_POLY | VREN_DIRTY_BIAS | VREN_DIRTY_STENCIL;
+                    if (st->scissor_enabled) {
+                        if (sc_x1 < sc_x0 || sc_y1 < sc_y0) {
+                            sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_ALL, 0, 0, rt_w - 1u, rt_h - 1u);
+                        } else {
+                            sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE,
+                                                (uint32_t)sc_x0, (uint32_t)sc_y0,
+                                                (uint32_t)sc_x1, (uint32_t)sc_y1);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (g_vren.scissor_mask_active != prev_mask_active) {
+            dirty |= VREN_DIRTY_STENCIL;
+        }
     }
 
     if (dirty & VREN_DIRTY_VIEWPORT) {
@@ -230,26 +339,6 @@ void vrenStateApplyToGxm(void) {
 
         sceGxmSetViewportEnable(ctx, SCE_GXM_VIEWPORT_ENABLED);
         vrenGxmSetViewportVfp(ctx, x_off, x_scale, y_off, y_scale, z_off, z_scale);
-    }
-
-    if (dirty & VREN_DIRTY_SCISSOR) {
-        if (st->scissor_enabled) {
-            int x0 = st->sc_x;
-            int y0 = is_fbo ? st->sc_y : ((int)rt_h - (st->sc_y + st->sc_h));
-            int x1 = x0 + st->sc_w - 1;
-            int y1 = y0 + st->sc_h - 1;
-            if (x0 < 0) x0 = 0;
-            if (y0 < 0) y0 = 0;
-            if (x1 >= (int)rt_w) x1 = (int)rt_w - 1;
-            if (y1 >= (int)rt_h) y1 = (int)rt_h - 1;
-            if (x1 < x0 || y1 < y0) {
-                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_ALL, 0, 0, rt_w - 1u, rt_h - 1u);
-            } else {
-                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1);
-            }
-        } else {
-            sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, rt_w - 1u, rt_h - 1u);
-        }
     }
 
     if (dirty & VREN_DIRTY_DEPTH) {
@@ -297,17 +386,39 @@ void vrenStateApplyToGxm(void) {
 
     if (dirty & VREN_DIRTY_STENCIL) {
         if (st->stencil_test) {
-            SceGxmStencilFunc sf = mapStencilFunc(st->stencil_func);
+            SceGxmStencilFunc sf    = mapStencilFunc(st->stencil_func);
             SceGxmStencilOp   op_sf = mapStencilOp(st->stencil_sfail);
             SceGxmStencilOp   op_df = mapStencilOp(st->stencil_dpfail);
             SceGxmStencilOp   op_dp = mapStencilOp(st->stencil_dppass);
             uint8_t cmask = (uint8_t)(st->stencil_mask & 0xFFu);
             uint8_t wmask = (uint8_t)(st->stencil_wmask & 0xFFu);
             uint8_t sref  = (uint8_t)((st->stencil_ref < 0) ? 0 : (st->stencil_ref > 255 ? 255 : st->stencil_ref));
+            if (g_vren.scissor_mask_active) {
+                wmask &= 0x7Fu;
+                if (st->stencil_func == GL_ALWAYS) {
+                    sf    = SCE_GXM_STENCIL_FUNC_EQUAL;
+                    op_sf = SCE_GXM_STENCIL_OP_KEEP;
+                    cmask = 0x80u;
+                    sref  = (uint8_t)((sref & 0x7Fu) | 0x80u);
+                } else if (st->stencil_func == GL_EQUAL) {
+                    sf    = SCE_GXM_STENCIL_FUNC_EQUAL;
+                    cmask = (uint8_t)((cmask & 0x7Fu) | 0x80u);
+                    sref  = (uint8_t)((sref & 0x7Fu) | 0x80u);
+                }
+            }
             sceGxmSetFrontStencilFunc(ctx, sf, op_sf, op_df, op_dp, cmask, wmask);
             sceGxmSetBackStencilFunc(ctx,  sf, op_sf, op_df, op_dp, cmask, wmask);
             sceGxmSetFrontStencilRef(ctx, sref);
             sceGxmSetBackStencilRef(ctx,  sref);
+        } else if (g_vren.scissor_mask_active) {
+            sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_EQUAL,
+                                      SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                      0x80u, 0x00u);
+            sceGxmSetBackStencilFunc(ctx,  SCE_GXM_STENCIL_FUNC_EQUAL,
+                                      SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                      0x80u, 0x00u);
+            sceGxmSetFrontStencilRef(ctx, 0x80u);
+            sceGxmSetBackStencilRef(ctx,  0x80u);
         } else {
             sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
                                       SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
@@ -1556,6 +1667,199 @@ void vrenDrawElementsBaseVertex(uint32_t mode, int32_t count, uint32_t type,
     drawElementsImpl((GLenum)mode, (GLsizei)count, (GLenum)type, indices, basevertex);
 }
 
+/* --- Hardware 1-Pixel Scissor Stencil Mask (bit 0x80 on existing S8D24 surface) --- */
+
+static bool emitScissorStencilMask(uint32_t rt_w, uint32_t rt_h, int x0, int y0, int x1, int y1) {
+    if (!g_vren.clear_ready || !g_vren.gxm_ctx || rt_w == 0 || rt_h == 0) return false;
+
+    VrenProgramObj *cprog = &g_vren.programs[g_vren.clear_prog];
+    if (!cprog->linked) return false;
+
+    SceGxmVertexAttribute va;
+    va.streamIndex    = 0;
+    va.offset         = 0;
+    va.format         = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+    va.componentCount = 2;
+    va.regIndex       = g_vren.clear_pos_reg;
+
+    SceGxmVertexStream vs;
+    vs.stride      = sizeof(float) * 2u;
+    vs.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
+
+    SceGxmBlendInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.colorMask = SCE_GXM_COLOR_MASK_NONE;
+    bi.colorFunc = SCE_GXM_BLEND_FUNC_NONE;
+    bi.alphaFunc = SCE_GXM_BLEND_FUNC_NONE;
+    bi.colorSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+    bi.colorDst  = SCE_GXM_BLEND_FACTOR_ZERO;
+    bi.alphaSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+    bi.alphaDst  = SCE_GXM_BLEND_FACTOR_ZERO;
+
+    SceGxmVertexProgram   *vp = resolvePatchedVP(cprog, &va, 1, &vs, 1);
+    SceGxmFragmentProgram *fp = resolvePatchedFP(cprog, &bi, activeTargetMsaa());
+    if (!vp || !fp) return false;
+
+    /* Stage exact 1-pixel quad in top-left screen NDC: sx = 0.5*rt_w*(1 + nx), sy = 0.5*rt_h*(1 + ny) */
+    uint8_t *raw = (uint8_t *)vrenAllocScratch(sizeof(float) * 8u + sizeof(uint16_t) * 6u, 4u);
+    if (!raw) return false;
+    float    *qverts = (float *)raw;
+    uint16_t *qidx   = (uint16_t *)(raw + sizeof(float) * 8u);
+
+    const float inv_w = 2.0f / (float)rt_w;
+    const float inv_h = 2.0f / (float)rt_h;
+    const float nx0   = (float)x0 * inv_w - 1.0f;
+    const float ny0   = (float)y0 * inv_h - 1.0f;
+    const float nx1   = (float)(x1 + 1) * inv_w - 1.0f;
+    const float ny1   = (float)(y1 + 1) * inv_h - 1.0f;
+
+    qverts[0] = nx0; qverts[1] = ny0;
+    qverts[2] = nx1; qverts[3] = ny0;
+    qverts[4] = nx0; qverts[5] = ny1;
+    qverts[6] = nx1; qverts[7] = ny1;
+    qidx[0] = 0; qidx[1] = 1; qidx[2] = 2;
+    qidx[3] = 2; qidx[4] = 1; qidx[5] = 3;
+
+    SceGxmContext *ctx = g_vren.gxm_ctx;
+    GLuint saved_prog  = g_vren.st.active_program;
+
+    sceGxmSetViewportEnable(ctx, SCE_GXM_VIEWPORT_ENABLED);
+    vrenGxmSetViewportVfp(ctx,
+                         0.5f * (float)rt_w, 0.5f * (float)rt_w,
+                         0.5f * (float)rt_h, 0.5f * (float)rt_h,
+                         0.5f, 0.5f);
+    sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontPolygonMode(ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    sceGxmSetBackPolygonMode(ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    sceGxmSetFrontFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+    sceGxmSetBackFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetBackDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetBackDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetFrontDepthBias(ctx, 0, 0);
+    sceGxmSetBackDepthBias(ctx, 0, 0);
+
+    g_vren.st.active_program = g_vren.clear_prog;
+    glUniform1f(g_vren.clear_u_depth, 0.0f);
+
+    sceGxmSetVertexProgram(ctx, vp);
+    sceGxmSetFragmentProgram(ctx, fp);
+    bindProgramUniformsAndSamplers(g_vren.clear_prog, cprog, true, true);
+
+    /* Pass 1: Clear bit 0x80 inside the active coarse 32x32 RegionClip tiles (bits 0..6 preserved). */
+    sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                              SCE_GXM_STENCIL_OP_ZERO, SCE_GXM_STENCIL_OP_ZERO, SCE_GXM_STENCIL_OP_ZERO,
+                              0xFFu, 0x80u);
+    sceGxmSetBackStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                             SCE_GXM_STENCIL_OP_ZERO, SCE_GXM_STENCIL_OP_ZERO, SCE_GXM_STENCIL_OP_ZERO,
+                             0xFFu, 0x80u);
+    sceGxmSetFrontStencilRef(ctx, 0x00u);
+    sceGxmSetBackStencilRef(ctx, 0x00u);
+    sceGxmSetVertexStream(ctx, 0, g_vren.clear_vtx_gpu);
+    sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g_vren.clear_idx_gpu, 3);
+
+    /* Pass 2: Set bit 0x80 on the exact 1-pixel scissor rectangle [x0..x1, y0..y1]. */
+    sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                              SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE,
+                              0xFFu, 0x80u);
+    sceGxmSetBackStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                             SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE,
+                             0xFFu, 0x80u);
+    sceGxmSetFrontStencilRef(ctx, 0x80u);
+    sceGxmSetBackStencilRef(ctx, 0x80u);
+    sceGxmSetVertexStream(ctx, 0, qverts);
+    sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, qidx, 6);
+
+    g_vren.st.active_program    = saved_prog;
+    g_vren.scissor_mask_valid   = true;
+    g_vren.scissor_bit_dirty    = true;
+    g_vren.scissor_mask_rect[0] = x0;
+    g_vren.scissor_mask_rect[1] = y0;
+    g_vren.scissor_mask_rect[2] = x1;
+    g_vren.scissor_mask_rect[3] = y1;
+    vrenGxmInvalidateBindings();
+    return true;
+}
+
+static bool clearScissorStencilBit(uint32_t rt_w, uint32_t rt_h) {
+    if (!g_vren.clear_ready || !g_vren.gxm_ctx || rt_w == 0 || rt_h == 0) return false;
+
+    VrenProgramObj *cprog = &g_vren.programs[g_vren.clear_prog];
+    if (!cprog->linked) return false;
+
+    SceGxmVertexAttribute va;
+    va.streamIndex    = 0;
+    va.offset         = 0;
+    va.format         = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+    va.componentCount = 2;
+    va.regIndex       = g_vren.clear_pos_reg;
+
+    SceGxmVertexStream vs;
+    vs.stride      = sizeof(float) * 2u;
+    vs.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
+
+    SceGxmBlendInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.colorMask = SCE_GXM_COLOR_MASK_NONE;
+    bi.colorFunc = SCE_GXM_BLEND_FUNC_NONE;
+    bi.alphaFunc = SCE_GXM_BLEND_FUNC_NONE;
+    bi.colorSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+    bi.colorDst  = SCE_GXM_BLEND_FACTOR_ZERO;
+    bi.alphaSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+    bi.alphaDst  = SCE_GXM_BLEND_FACTOR_ZERO;
+
+    SceGxmVertexProgram   *vp = resolvePatchedVP(cprog, &va, 1, &vs, 1);
+    SceGxmFragmentProgram *fp = resolvePatchedFP(cprog, &bi, activeTargetMsaa());
+    if (!vp || !fp) return false;
+
+    SceGxmContext *ctx = g_vren.gxm_ctx;
+    GLuint saved_prog  = g_vren.st.active_program;
+
+    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, rt_w - 1u, rt_h - 1u);
+    sceGxmSetViewportEnable(ctx, SCE_GXM_VIEWPORT_ENABLED);
+    vrenGxmSetViewportVfp(ctx,
+                         0.5f * (float)rt_w, 0.5f * (float)rt_w,
+                         0.5f * (float)rt_h, 0.5f * (float)rt_h,
+                         0.5f, 0.5f);
+    sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontPolygonMode(ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    sceGxmSetBackPolygonMode(ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    sceGxmSetFrontFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+    sceGxmSetBackFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetBackDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetBackDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetFrontDepthBias(ctx, 0, 0);
+    sceGxmSetBackDepthBias(ctx, 0, 0);
+
+    uint8_t bg_bit = (uint8_t)(g_vren.scene_bg_stencil & 0x80u);
+    sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                              SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE,
+                              0xFFu, 0x80u);
+    sceGxmSetBackStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                             SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE,
+                             0xFFu, 0x80u);
+    sceGxmSetFrontStencilRef(ctx, bg_bit);
+    sceGxmSetBackStencilRef(ctx, bg_bit);
+
+    g_vren.st.active_program = g_vren.clear_prog;
+    glUniform1f(g_vren.clear_u_depth, 0.0f);
+
+    sceGxmSetVertexProgram(ctx, vp);
+    sceGxmSetFragmentProgram(ctx, fp);
+    bindProgramUniformsAndSamplers(g_vren.clear_prog, cprog, true, true);
+    sceGxmSetVertexStream(ctx, 0, g_vren.clear_vtx_gpu);
+    sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g_vren.clear_idx_gpu, 3);
+
+    g_vren.st.active_program  = saved_prog;
+    g_vren.scissor_mask_valid = false;
+    g_vren.scissor_bit_dirty  = false;
+    vrenGxmInvalidateBindings();
+    return true;
+}
+
 /* --- Clear Implementation (Hardware tile-clear for depth/stencil + fullscreen Cg pass) --- */
 
 void glClear(GLbitfield mask) {
@@ -1603,6 +1907,7 @@ void glClear(GLbitfield mask) {
     vrenGxmGetActiveTargetSize(&rt_w, &rt_h, &is_fbo);
 
     SceGxmContext *ctx = g_vren.gxm_ctx;
+    bool use_clear_scissor_mask = false;
     if (scissored) {
         int x0 = g_vren.st.sc_x;
         int y0 = is_fbo ? g_vren.st.sc_y : ((int)rt_h - (g_vren.st.sc_y + g_vren.st.sc_h));
@@ -1614,6 +1919,17 @@ void glClear(GLbitfield mask) {
         if (y1 >= (int)rt_h) y1 = (int)rt_h - 1;
         if (x1 < x0 || y1 < y0) return;
         sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1);
+        if (!need_quad_stencil && activeTargetHasDepthStencil() &&
+            !isScissorTileAligned(x0, y0, x1, y1, rt_w, rt_h)) {
+            bool rect_changed = !g_vren.scissor_mask_valid ||
+                                g_vren.scissor_mask_rect[0] != x0 ||
+                                g_vren.scissor_mask_rect[1] != y0 ||
+                                g_vren.scissor_mask_rect[2] != x1 ||
+                                g_vren.scissor_mask_rect[3] != y1;
+            if (!rect_changed || emitScissorStencilMask(rt_w, rt_h, x0, y0, x1, y1)) {
+                use_clear_scissor_mask = true;
+            }
+        }
     } else {
         sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, rt_w - 1u, rt_h - 1u);
     }
@@ -1642,6 +1958,12 @@ void glClear(GLbitfield mask) {
         }
         uint8_t wmask = (uint8_t)(g_vren.st.stencil_wmask & 0xFFu);
         uint8_t sref  = (uint8_t)(g_vren.st.clear_stencil & 0xFF);
+        g_vren.scissor_mask_valid  = false;
+        g_vren.scissor_mask_active = false;
+        if (!scissored && (wmask & 0x80u)) {
+            g_vren.scissor_bit_dirty = false;
+            g_vren.scene_bg_stencil  = sref;
+        }
         sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
                                   SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE,
                                   0xFFu, wmask);
@@ -1650,6 +1972,15 @@ void glClear(GLbitfield mask) {
                                   0xFFu, wmask);
         sceGxmSetFrontStencilRef(ctx, sref);
         sceGxmSetBackStencilRef(ctx,  sref);
+    } else if (use_clear_scissor_mask) {
+        sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_EQUAL,
+                                  SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                  0x80u, 0x00u);
+        sceGxmSetBackStencilFunc(ctx,  SCE_GXM_STENCIL_FUNC_EQUAL,
+                                  SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                  0x80u, 0x00u);
+        sceGxmSetFrontStencilRef(ctx, 0x80u);
+        sceGxmSetBackStencilRef(ctx,  0x80u);
     } else {
         sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
                                   SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,

@@ -331,6 +331,10 @@ typedef struct VrenRuntime {
     bool                  drew_in_scene;
     bool                  in_splash;
     bool                  fbo_depth_store_off;
+    bool                  scissor_mask_valid;
+    bool                  scissor_mask_active;
+    bool                  scissor_bit_dirty;
+    int                   scissor_mask_rect[4];
     GLuint                scene_fbo;
     float                 scene_bg_depth;
     uint8_t               scene_bg_stencil;

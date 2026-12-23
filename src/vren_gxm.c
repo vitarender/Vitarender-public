@@ -469,8 +469,11 @@ void vrenGxmGetActiveTargetSize(uint32_t *out_w, uint32_t *out_h, bool *out_is_f
 void vrenGxmEndCurrentScene(void) {
     if (!g_vren.in_scene || !g_vren.gxm_ctx) return;
     sceGxmEndScene(g_vren.gxm_ctx, NULL, NULL);
-    g_vren.in_scene      = false;
-    g_vren.drew_in_scene = false;
+    g_vren.in_scene            = false;
+    g_vren.drew_in_scene       = false;
+    g_vren.scissor_mask_valid  = false;
+    g_vren.scissor_mask_active = false;
+    g_vren.scissor_bit_dirty   = false;
 }
 
 void vrenSetFboDepthStore(bool enable) {
@@ -523,11 +526,14 @@ void vrenGxmEnsureScene(void) {
         vrenLog("gxm: sceGxmBeginScene(fbo=%u) failed: 0x%08X", g_vren.scene_fbo, r);
         return;
     }
-    g_vren.scene_bg_depth   = g_vren.st.clear_depth;
-    g_vren.scene_bg_stencil = (uint8_t)(g_vren.st.clear_stencil & 0xFF);
-    g_vren.in_scene         = true;
-    g_vren.drew_in_scene    = false;
-    g_vren.st.dirty_mask    = VREN_DIRTY_ALL;
+    g_vren.scene_bg_depth      = g_vren.st.clear_depth;
+    g_vren.scene_bg_stencil    = (uint8_t)(g_vren.st.clear_stencil & 0xFF);
+    g_vren.in_scene            = true;
+    g_vren.drew_in_scene       = false;
+    g_vren.scissor_mask_valid  = false;
+    g_vren.scissor_mask_active = false;
+    g_vren.scissor_bit_dirty   = false;
+    g_vren.st.dirty_mask       = VREN_DIRTY_ALL;
     vrenGxmInvalidateBindings();
 }
 
@@ -715,9 +721,12 @@ void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
 
     sceGxmPadHeartbeat(&g_vren.fb_surface[g_vren.back_buf], g_vren.fb_sync[g_vren.back_buf]);
     sceGxmEndScene(g_vren.gxm_ctx, NULL, NULL);
-    g_vren.in_scene      = false;
-    g_vren.drew_in_scene = false;
-    g_vren.st.bound_fbo  = prev_fbo;
+    g_vren.in_scene            = false;
+    g_vren.drew_in_scene       = false;
+    g_vren.scissor_mask_valid  = false;
+    g_vren.scissor_mask_active = false;
+    g_vren.scissor_bit_dirty   = false;
+    g_vren.st.bound_fbo        = prev_fbo;
 
     if (update_common_dialog) {
         SceCommonDialogUpdateParam up;
