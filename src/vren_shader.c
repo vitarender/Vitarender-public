@@ -94,7 +94,7 @@ static void vrenHashShaderKey(const char *src, uint32_t src_len, GLenum stage,
     uint64_t h2 = 0x9E3779B97F4A7C15ULL   ^ ((uint64_t)src_len << 32) ^ (uint64_t)stage;
     const uint8_t *p = (const uint8_t *)src;
     /* Mix format version tag so future compiler option changes invalidate cleanly */
-    static const uint8_t k_tag[] = "VREN_GXP_V1";
+    static const uint8_t k_tag[] = "VREN_GXP_V2";
     for (size_t i = 0; i < sizeof(k_tag) - 1u; ++i) {
         h1 ^= k_tag[i];
         h1 *= 1099511628211ULL;
@@ -231,9 +231,11 @@ bool vrenCompileCgToGxp(const char *src, uint32_t src_len, GLenum stage,
     opts.useFx             = 0;
     opts.noStdlib          = 0;
     opts.optimizationLevel = 3;
-    opts.useFastmath       = 1;
-    opts.useFastprecision  = 1;
-    opts.useFastint        = 1;
+    /* Keep full IEEE F32 + exact 32-bit int indexing on vertex shaders (SGX543 fastint/fastprecision
+     * breaks dynamic uniform-array indexing and blended skinning on real Vita hardware). */
+    opts.useFastmath       = (stage == GL_FRAGMENT_SHADER) ? 1 : 0;
+    opts.useFastprecision  = (stage == GL_FRAGMENT_SHADER) ? 1 : 0;
+    opts.useFastint        = (stage == GL_FRAGMENT_SHADER) ? 1 : 0;
     opts.warningLevel      = 1;
     opts.pedantic          = 0;
 
@@ -684,6 +686,7 @@ static void reflectStageUniforms(VrenProgramObj *prog, const SceGxmProgram *gxp,
         snprintf(slot->name, sizeof(slot->name), "%s", name);
 
         if (slot->is_sampler) {
+            slot->is_cube      = sceGxmProgramParameterIsSamplerCube(param) ? true : false;
             slot->res_index    = sceGxmProgramParameterGetResourceIndex(param);
             slot->sampler_unit = (slot->res_index < VREN_MAX_TEX_UNITS) ? (int)slot->res_index : 0;
             if (prog->sampler_count < VREN_MAX_SAMPLERS) {

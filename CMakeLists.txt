@@ -13,6 +13,8 @@ project(VitaRender C)
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu11 -fsigned-char -mcpu=cortex-a9 -mtune=cortex-a9 -Wall -Wextra")
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 
+option(VITARENDER_DEV_TOOLS "Enable Dev Tools tab in overlay (AI perf recorder, GPU overrides)" OFF)
+
 # --- libVitaRender.a (independent SceGxm runtime, public domain / Unlicense) ---
 add_library(VitaRender STATIC
   src/vren_log.c
@@ -27,6 +29,10 @@ add_library(VitaRender STATIC
   src/vren_jpeg.c
   src/vren_splash.c
 )
+
+if(VITARENDER_DEV_TOOLS)
+  target_compile_definitions(VitaRender PRIVATE VREN_DEV_TOOLS=1)
+endif()
 
 target_include_directories(VitaRender
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include

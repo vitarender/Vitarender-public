@@ -739,8 +739,32 @@ static inline void writeShadowUniform(VrenProgramObj *p, VrenUniformSlot *u,
             memcpy(dst, &sv, 4u);
         } else {
             uint32_t bytes = float_count * 4u;
-            if (!already_dirty && memcmp(dst, src, bytes) == 0) return;
-            memcpy(dst, src, bytes);
+            /* Large uniform blocks (e.g. D3D9 VS constant banks) almost always changed;
+             * skip redundant memcmp and copy directly with 64B NEON bursts. */
+            if (bytes < 64u) {
+                if (!already_dirty && memcmp(dst, src, bytes) == 0) return;
+                memcpy(dst, src, bytes);
+            } else {
+                uint8_t       *d8 = (uint8_t *)dst;
+                const uint8_t *s8 = (const uint8_t *)src;
+                uint32_t rem = bytes;
+                while (rem >= 64u) {
+                    uint32x4_t q0 = vld1q_u32((const uint32_t *)(s8 +  0));
+                    uint32x4_t q1 = vld1q_u32((const uint32_t *)(s8 + 16));
+                    uint32x4_t q2 = vld1q_u32((const uint32_t *)(s8 + 32));
+                    uint32x4_t q3 = vld1q_u32((const uint32_t *)(s8 + 48));
+                    vst1q_u32((uint32_t *)(d8 +  0), q0);
+                    vst1q_u32((uint32_t *)(d8 + 16), q1);
+                    vst1q_u32((uint32_t *)(d8 + 32), q2);
+                    vst1q_u32((uint32_t *)(d8 + 48), q3);
+                    s8 += 64; d8 += 64; rem -= 64u;
+                }
+                while (rem >= 16u) {
+                    vst1q_u32((uint32_t *)d8, vld1q_u32((const uint32_t *)s8));
+                    s8 += 16; d8 += 16; rem -= 16u;
+                }
+                if (rem > 0) memcpy(d8, s8, rem);
+            }
         }
     } else {
         sceGxmSetUniformDataF(shadow, u->param, comp_offset, float_count, src);
@@ -884,6 +908,22 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
         else          g_vren.st.client_attr_mask &= (uint16_t)~(1u << index);
     }
     g_vren.st.attrib_layout_dirty = true;
+}
+
+void vrenRebindStream0Vbo(uint32_t vbo) {
+    if (vbo == 0 || vbo >= VREN_MAX_BUFFERS) return;
+    g_vren.st.bound_vbo = vbo;
+    for (int i = 0; i < VREN_MAX_ATTRIBS; ++i) {
+        if (g_vren.st.attribs[i].enabled) {
+            g_vren.st.attribs[i].vbo_id = vbo;
+        }
+    }
+    g_vren.st.client_attr_mask = 0u;
+    if (g_vren.cached_vp_valid && g_vren.cached_stream_count == 1u) {
+        g_vren.cached_stream_vbo[0] = vbo;
+    } else {
+        g_vren.st.attrib_layout_dirty = true;
+    }
 }
 
 /* --- Program Variant Patching & Draw Execution --- */
@@ -1080,9 +1120,10 @@ static inline void bindProgramUniformsAndSamplers(GLuint pid, VrenProgramObj *pr
         VrenUniformSlot *u = &prog->uniforms[prog->sampler_slots[i]];
         uint32_t unit = (u->sampler_unit >= 0 && u->sampler_unit < VREN_MAX_TEX_UNITS)
                         ? (uint32_t)u->sampler_unit : 0u;
-        GLuint tid = g_vren.st.bound_tex[unit];
-        const SceGxmTexture *gxm_tex = &g_vren.fallback_tex;
-        if (tid != 0 && tid < VREN_MAX_TEXTURES && g_vren.textures[tid].valid) {
+        GLuint tid = u->is_cube ? g_vren.st.bound_tex_cube[unit] : g_vren.st.bound_tex[unit];
+        const SceGxmTexture *gxm_tex = u->is_cube ? &g_vren.fallback_cube_tex : &g_vren.fallback_tex;
+        if (tid != 0 && tid < VREN_MAX_TEXTURES && g_vren.textures[tid].valid &&
+            g_vren.textures[tid].is_cube == u->is_cube) {
             gxm_tex = &g_vren.textures[tid].gxm_tex;
         }
         if (u->is_vertex) {
@@ -1419,7 +1460,8 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     }
 }
 
-void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
+static void drawElementsImpl(GLenum mode, GLsizei count, GLenum type,
+                             const GLvoid *indices, uint32_t basevertex) {
     if (mode > GL_TRIANGLE_FAN ||
         (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT)) {
         g_vren.st.last_error = GL_INVALID_ENUM;
@@ -1502,7 +1544,16 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indic
         client_count = max_i + 1u;
     }
 
-    submitDraw(mode, fmt, gpu_idx, draw_count, 0u, client_count);
+    submitDraw(mode, fmt, gpu_idx, draw_count, basevertex, client_count);
+}
+
+void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
+    drawElementsImpl(mode, count, type, indices, 0u);
+}
+
+void vrenDrawElementsBaseVertex(uint32_t mode, int32_t count, uint32_t type,
+                                const void *indices, uint32_t basevertex) {
+    drawElementsImpl((GLenum)mode, (GLsizei)count, (GLenum)type, indices, basevertex);
 }
 
 /* --- Clear Implementation (Hardware tile-clear for depth/stencil + fullscreen Cg pass) --- */

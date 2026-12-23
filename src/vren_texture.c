@@ -104,18 +104,87 @@ static bool ensureTextureMipChainAllocated(VrenTextureObj *t) {
     return true;
 }
 
+static int cubeFaceIndex(GLenum target) {
+    if (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
+        return (int)(target - GL_TEXTURE_CUBE_MAP_POSITIVE_X);
+    }
+    return -1;
+}
+
+static uint32_t calcCubeFaceAlign(uint32_t dim, uint32_t bpp, uint32_t block_bytes, bool mipmapped) {
+    if (!mipmapped) return 4u;
+    if (dim >= 32u && (bpp == 1u || block_bytes > 0u)) return 2048u;
+    if (dim >= 16u && (bpp == 2u || bpp == 4u))        return 2048u;
+    return 4u;
+}
+
+static uint32_t calcCubeFaceStride(uint32_t dim, uint32_t bpp, uint32_t block_bytes, bool mipmapped) {
+    if (!mipmapped) {
+        uint32_t lv0 = calcSwizzledLevelBytes(dim, dim, bpp, block_bytes);
+        return VREN_ALIGN_UP(lv0, 4u);
+    }
+    uint32_t max_l = calcMaxMipLevels(dim, dim);
+    uint32_t chain = calcSwizzledMipOffset(dim, dim, bpp, block_bytes, max_l);
+    uint32_t align = calcCubeFaceAlign(dim, bpp, block_bytes, true);
+    return VREN_ALIGN_UP(chain, align);
+}
+
+static bool ensureCubeMipChainAllocated(VrenTextureObj *t) {
+    uint32_t new_stride = calcCubeFaceStride(t->width, t->bpp, t->block_bytes, true);
+    uint32_t full_bytes = new_stride * 6u;
+    if (full_bytes < 64u) full_bytes = 64u;
+    if (t->data && t->cube_face_stride == new_stride && t->alloc_bytes >= full_bytes) return true;
+
+    void *new_mem = vrenAllocAligned(full_bytes, 64u, VREN_MEM_VRAM);
+    if (!new_mem) new_mem = vrenAllocAligned(full_bytes, 64u, VREN_MEM_RAM);
+    if (!new_mem) {
+        g_vren.st.last_error = GL_OUT_OF_MEMORY;
+        return false;
+    }
+    memset(new_mem, 0, full_bytes);
+
+    if (t->data && t->cube_face_stride > 0u) {
+        uint32_t old_copy = calcSwizzledMipOffset(t->width, t->height, t->bpp, t->block_bytes,
+                                                  t->mip_count ? t->mip_count : 1u);
+        if (old_copy > t->cube_face_stride) old_copy = t->cube_face_stride;
+        if (old_copy > new_stride)          old_copy = new_stride;
+        for (uint32_t face = 0u; face < 6u; ++face) {
+            memcpy((uint8_t *)new_mem + (size_t)face * new_stride,
+                   (const uint8_t *)t->data + (size_t)face * t->cube_face_stride,
+                   old_copy);
+        }
+        vrenDeferredFree(t->data);
+    }
+    t->data             = new_mem;
+    t->alloc_bytes      = full_bytes;
+    t->cube_face_stride = new_stride;
+    return true;
+}
+
 void vrenTextureInitFallback(void) {
     uint32_t stride_px = 8u;
     g_vren.fallback_tex_data = vrenAllocAligned(stride_px * 4u, 16u, VREN_MEM_RAM);
-    if (!g_vren.fallback_tex_data) return;
-    memset(g_vren.fallback_tex_data, 0xFF, stride_px * 4u);
-    sceGxmTextureInitLinear(&g_vren.fallback_tex, g_vren.fallback_tex_data,
-                            SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 1, 1, 0);
-    sceGxmTextureSetMinFilter(&g_vren.fallback_tex, SCE_GXM_TEXTURE_FILTER_POINT);
-    sceGxmTextureSetMagFilter(&g_vren.fallback_tex, SCE_GXM_TEXTURE_FILTER_POINT);
-    sceGxmTextureSetMipFilter(&g_vren.fallback_tex, SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
-    sceGxmTextureSetUAddrMode(&g_vren.fallback_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
-    sceGxmTextureSetVAddrMode(&g_vren.fallback_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    if (g_vren.fallback_tex_data) {
+        memset(g_vren.fallback_tex_data, 0xFF, stride_px * 4u);
+        sceGxmTextureInitLinear(&g_vren.fallback_tex, g_vren.fallback_tex_data,
+                                SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 1, 1, 0);
+        sceGxmTextureSetMinFilter(&g_vren.fallback_tex, SCE_GXM_TEXTURE_FILTER_POINT);
+        sceGxmTextureSetMagFilter(&g_vren.fallback_tex, SCE_GXM_TEXTURE_FILTER_POINT);
+        sceGxmTextureSetMipFilter(&g_vren.fallback_tex, SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+        sceGxmTextureSetUAddrMode(&g_vren.fallback_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+        sceGxmTextureSetVAddrMode(&g_vren.fallback_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    }
+    g_vren.fallback_cube_data = vrenAllocAligned(64u, 64u, VREN_MEM_RAM);
+    if (g_vren.fallback_cube_data) {
+        memset(g_vren.fallback_cube_data, 0xFF, 64u);
+        sceGxmTextureInitCube(&g_vren.fallback_cube_tex, g_vren.fallback_cube_data,
+                              SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 1, 1, 0);
+        sceGxmTextureSetMinFilter(&g_vren.fallback_cube_tex, SCE_GXM_TEXTURE_FILTER_POINT);
+        sceGxmTextureSetMagFilter(&g_vren.fallback_cube_tex, SCE_GXM_TEXTURE_FILTER_POINT);
+        sceGxmTextureSetMipFilter(&g_vren.fallback_cube_tex, SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+        sceGxmTextureSetUAddrMode(&g_vren.fallback_cube_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+        sceGxmTextureSetVAddrMode(&g_vren.fallback_cube_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    }
 }
 
 static uint8_t *g_swiz_tmp     = NULL;
@@ -131,6 +200,10 @@ void vrenTextureDestroyAll(void) {
     if (g_vren.fallback_tex_data) {
         vrenFree(g_vren.fallback_tex_data);
         g_vren.fallback_tex_data = NULL;
+    }
+    if (g_vren.fallback_cube_data) {
+        vrenFree(g_vren.fallback_cube_data);
+        g_vren.fallback_cube_data = NULL;
     }
     free(g_swiz_tmp);
     g_swiz_tmp     = NULL;
@@ -169,8 +242,8 @@ void vrenTextureApplyParams(VrenTextureObj *t) {
 
     SceGxmTextureAddrMode u_mode = mapWrap(t->wrap_s);
     SceGxmTextureAddrMode v_mode = mapWrap(t->wrap_t);
-    /* Real PS Vita SGX543 hardware only supports REPEAT/MIRROR on swizzled POT textures */
-    if (!t->is_swizzled || t->is_fbo_target) {
+    /* Real PS Vita SGX543 hardware only supports REPEAT/MIRROR on swizzled POT 2D textures */
+    if (!t->is_swizzled || t->is_fbo_target || t->is_cube) {
         u_mode = SCE_GXM_TEXTURE_ADDR_CLAMP;
         v_mode = SCE_GXM_TEXTURE_ADDR_CLAMP;
     }
@@ -303,6 +376,12 @@ static VrenTextureObj *getBoundTexture(void) {
     return &g_vren.textures[id];
 }
 
+static VrenTextureObj *getBoundCubeTexture(void) {
+    GLuint id = g_vren.st.bound_tex_cube[g_vren.st.active_tex_unit];
+    if (id == 0 || id >= VREN_MAX_TEXTURES || !g_vren.textures[id].used) return NULL;
+    return &g_vren.textures[id];
+}
+
 /* --- GL Texture API --- */
 
 void glActiveTexture(GLenum texture) {
@@ -343,7 +422,8 @@ void glDeleteTextures(GLsizei n, const GLuint *textures) {
         }
         vrenFboNotifyTexChanged(id, true);
         for (uint32_t u = 0; u < VREN_MAX_TEX_UNITS; ++u) {
-            if (g_vren.st.bound_tex[u] == id) g_vren.st.bound_tex[u] = 0;
+            if (g_vren.st.bound_tex[u] == id)      g_vren.st.bound_tex[u] = 0;
+            if (g_vren.st.bound_tex_cube[u] == id) g_vren.st.bound_tex_cube[u] = 0;
         }
         memset(&g_vren.textures[id], 0, sizeof(VrenTextureObj));
     }
@@ -351,14 +431,19 @@ void glDeleteTextures(GLsizei n, const GLuint *textures) {
 }
 
 void glBindTexture(GLenum target, GLuint texture) {
-    if (target != GL_TEXTURE_2D) return;
     if (texture >= VREN_MAX_TEXTURES) return;
-    g_vren.st.bound_tex[g_vren.st.active_tex_unit] = texture;
+    if (target == GL_TEXTURE_2D) {
+        g_vren.st.bound_tex[g_vren.st.active_tex_unit] = texture;
+    } else if (target == GL_TEXTURE_CUBE_MAP) {
+        g_vren.st.bound_tex_cube[g_vren.st.active_tex_unit] = texture;
+    }
 }
 
 void glTexParameteri(GLenum target, GLenum pname, GLint param) {
-    if (target != GL_TEXTURE_2D) return;
-    VrenTextureObj *t = getBoundTexture();
+    VrenTextureObj *t = NULL;
+    if (target == GL_TEXTURE_2D)            t = getBoundTexture();
+    else if (target == GL_TEXTURE_CUBE_MAP) t = getBoundCubeTexture();
+    else return;
     if (!t) return;
 
     switch (pname) {
@@ -378,6 +463,8 @@ void glTexParameteri(GLenum target, GLenum pname, GLint param) {
             if (t->wrap_t == param) return;
             t->wrap_t = param;
             break;
+        case GL_TEXTURE_WRAP_R:
+            return;
         default: return;
     }
     if (t->valid) {
@@ -604,13 +691,14 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
 {
     (void)internalformat;
     (void)border;
-    if (target != GL_TEXTURE_2D || level < 0) return;
+    int cube_face = cubeFaceIndex(target);
+    if ((target != GL_TEXTURE_2D && cube_face < 0) || level < 0) return;
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
         g_vren.st.last_error = GL_INVALID_VALUE;
         return;
     }
 
-    VrenTextureObj *t = getBoundTexture();
+    VrenTextureObj *t = (cube_face >= 0) ? getBoundCubeTexture() : getBoundTexture();
     if (!t) return;
 
     SceGxmTextureFormat gxm_fmt;
@@ -624,6 +712,101 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
 
     uint32_t w = (uint32_t)width;
     uint32_t h = (uint32_t)height;
+
+    /* Native hardware cubemap upload (sceGxmTextureInitCube, POT square faces) */
+    if (cube_face >= 0) {
+        if (w != h || !isPow2(w)) {
+            g_vren.st.last_error = GL_INVALID_VALUE;
+            return;
+        }
+        if (level == 0) {
+            bool need_alloc = (!t->is_cube || !t->data || t->width != w || t->height != h ||
+                               t->gxm_fmt != gxm_fmt || t->bpp != bpp || t->block_bytes != 0u);
+            if (need_alloc) {
+                uint32_t fstride = calcCubeFaceStride(w, bpp, 0u, false);
+                uint32_t total   = fstride * 6u;
+                if (total < 64u) total = 64u;
+                if (t->data) {
+                    vrenDeferredFree(t->data);
+                    t->data = NULL;
+                }
+                void *gpu_mem = vrenAllocAligned(total, 64u, VREN_MEM_VRAM);
+                if (!gpu_mem) gpu_mem = vrenAllocAligned(total, 64u, VREN_MEM_RAM);
+                if (!gpu_mem) {
+                    g_vren.st.last_error = GL_OUT_OF_MEMORY;
+                    t->valid = false;
+                    return;
+                }
+                memset(gpu_mem, 0, total);
+                t->data              = gpu_mem;
+                t->alloc_bytes       = total;
+                t->cube_face_stride  = fstride;
+                t->width             = w;
+                t->height            = h;
+                t->stride_px         = w;
+                t->bpp               = bpp;
+                t->block_bytes       = 0u;
+                t->mip_count         = 1u;
+                t->gxm_fmt           = gxm_fmt;
+                t->is_fbo_target     = false;
+                t->is_linear_strided = false;
+                t->is_swizzled       = true;
+                t->is_cube           = true;
+            }
+            uint8_t *dst = (uint8_t *)t->data + (size_t)cube_face * t->cube_face_stride;
+            if (pixels) {
+                uint32_t align     = (uint32_t)g_vren.st.unpack_align;
+                uint32_t src_row   = w * (rgb24 ? 3u : bpp);
+                uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
+                if (!rgb24 && bpp == 2u && w >= 4u)      swizzleBlock4x4_16(dst, (const uint8_t *)pixels, w, h, src_pitch);
+                else if (!rgb24 && bpp == 4u && w >= 4u) swizzleBlock4x4_32(dst, (const uint8_t *)pixels, w, h, src_pitch);
+                else copyRowsToSwizzled(dst, w, h, 0u, 0u, (const uint8_t *)pixels, w, h, bpp, rgb24, align);
+            } else {
+                memset(dst, 0, w * h * bpp);
+            }
+            __sync_synchronize();
+            int r = sceGxmTextureInitCube(&t->gxm_tex, t->data, t->gxm_fmt, t->width, t->height,
+                                          (t->mip_count > 1u) ? t->mip_count : 0u);
+            if (r < 0) {
+                vrenLog("tex: sceGxmTextureInitCube(%ux%u fmt=0x%08X) failed: 0x%08X", w, h, gxm_fmt, r);
+                g_vren.st.last_error = GL_INVALID_OPERATION;
+                t->valid = false;
+                return;
+            }
+            t->valid = true;
+            g_vren.frame_tex_uploads++;
+            vrenTextureApplyParams(t);
+            return;
+        }
+        /* Cube mip level > 0 */
+        if (!t->valid || !t->is_cube || t->block_bytes != 0u || t->bpp != bpp) return;
+        uint32_t max_l = calcMaxMipLevels(t->width, t->height);
+        if ((uint32_t)level >= max_l) return;
+        uint32_t edim = t->width >> (uint32_t)level; if (edim == 0u) edim = 1u;
+        if (w != edim || h != edim) return;
+        if (!ensureCubeMipChainAllocated(t)) return;
+
+        uint32_t off = calcSwizzledMipOffset(t->width, t->height, t->bpp, 0u, (uint32_t)level);
+        uint8_t *dst = (uint8_t *)t->data + (size_t)cube_face * t->cube_face_stride + off;
+        if (pixels) {
+            uint32_t align     = (uint32_t)g_vren.st.unpack_align;
+            uint32_t src_row   = w * (rgb24 ? 3u : bpp);
+            uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
+            if (!rgb24 && bpp == 2u && w >= 4u)      swizzleBlock4x4_16(dst, (const uint8_t *)pixels, w, h, src_pitch);
+            else if (!rgb24 && bpp == 4u && w >= 4u) swizzleBlock4x4_32(dst, (const uint8_t *)pixels, w, h, src_pitch);
+            else copyRowsToSwizzled(dst, w, h, 0u, 0u, (const uint8_t *)pixels, w, h, bpp, rgb24, align);
+        } else {
+            memset(dst, 0, w * h * bpp);
+        }
+        if ((uint32_t)(level + 1) > t->mip_count) t->mip_count = (uint32_t)(level + 1);
+        __sync_synchronize();
+        if (sceGxmTextureInitCube(&t->gxm_tex, t->data, t->gxm_fmt, t->width, t->height, t->mip_count) < 0) {
+            t->mip_count = 1u;
+            sceGxmTextureInitCube(&t->gxm_tex, t->data, t->gxm_fmt, t->width, t->height, 0);
+        }
+        vrenTextureApplyParams(t);
+        return;
+    }
 
     /* Mipmap level > 0 upload into POT swizzled mip chain */
     if (level > 0) {
@@ -745,6 +928,8 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     t->is_fbo_target     = false;
     t->is_linear_strided = false;
     t->is_swizzled       = use_swizzle;
+    t->is_cube           = false;
+    t->cube_face_stride  = 0u;
     t->valid             = true;
     g_vren.frame_tex_uploads++;
 
@@ -885,13 +1070,14 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
                             GLsizei imageSize, const GLvoid *data)
 {
     (void)border;
-    if (target != GL_TEXTURE_2D || level < 0) return;
+    int cube_face = cubeFaceIndex(target);
+    if ((target != GL_TEXTURE_2D && cube_face < 0) || level < 0) return;
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || imageSize < 0) {
         g_vren.st.last_error = GL_INVALID_VALUE;
         return;
     }
 
-    VrenTextureObj *t = getBoundTexture();
+    VrenTextureObj *t = (cube_face >= 0) ? getBoundCubeTexture() : getBoundTexture();
     if (!t) return;
 
     SceGxmTextureFormat gxm_fmt;
@@ -926,6 +1112,93 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
     uint32_t min_src_bytes = bw * bh * block_bytes;
     if (data && (uint32_t)imageSize < min_src_bytes) {
         g_vren.st.last_error = GL_INVALID_VALUE;
+        return;
+    }
+
+    /* Native hardware compressed cubemap upload (POT square BC1/BC2/BC3 faces) */
+    if (cube_face >= 0) {
+        if (w != h || !isPow2(w)) {
+            g_vren.st.last_error = GL_INVALID_VALUE;
+            return;
+        }
+        if (level == 0) {
+            bool need_alloc = (!t->is_cube || !t->data || t->width != w || t->height != h ||
+                               t->gxm_fmt != gxm_fmt || t->block_bytes != block_bytes);
+            if (need_alloc) {
+                uint32_t fstride = calcCubeFaceStride(w, 0u, block_bytes, false);
+                uint32_t total   = fstride * 6u;
+                if (total < 64u) total = 64u;
+                if (t->data) {
+                    vrenDeferredFree(t->data);
+                    t->data = NULL;
+                }
+                void *gpu_mem = vrenAllocAligned(total, 64u, VREN_MEM_VRAM);
+                if (!gpu_mem) gpu_mem = vrenAllocAligned(total, 64u, VREN_MEM_RAM);
+                if (!gpu_mem) {
+                    g_vren.st.last_error = GL_OUT_OF_MEMORY;
+                    t->valid = false;
+                    return;
+                }
+                memset(gpu_mem, 0, total);
+                t->data              = gpu_mem;
+                t->alloc_bytes       = total;
+                t->cube_face_stride  = fstride;
+                t->width             = w;
+                t->height            = h;
+                t->stride_px         = bw * 4u;
+                t->bpp               = 0u;
+                t->block_bytes       = block_bytes;
+                t->mip_count         = 1u;
+                t->gxm_fmt           = gxm_fmt;
+                t->is_fbo_target     = false;
+                t->is_linear_strided = false;
+                t->is_swizzled       = true;
+                t->is_cube           = true;
+            }
+            uint8_t *dst = (uint8_t *)t->data + (size_t)cube_face * t->cube_face_stride;
+            if (data) {
+                if (bw == 1u && bh == 1u) memcpy(dst, data, block_bytes);
+                else swizzleBlocksBC(dst, bw, bh, (const uint8_t *)data, bw, bh, block_bytes);
+            } else {
+                memset(dst, 0, min_src_bytes);
+            }
+            __sync_synchronize();
+            int r = sceGxmTextureInitCube(&t->gxm_tex, t->data, t->gxm_fmt, t->width, t->height,
+                                          (t->mip_count > 1u) ? t->mip_count : 0u);
+            if (r < 0) {
+                vrenLog("tex: compressed sceGxmTextureInitCube(%ux%u fmt=0x%08X) failed: 0x%08X", w, h, gxm_fmt, r);
+                g_vren.st.last_error = GL_INVALID_OPERATION;
+                t->valid = false;
+                return;
+            }
+            t->valid = true;
+            g_vren.frame_tex_uploads++;
+            vrenTextureApplyParams(t);
+            return;
+        }
+        /* Compressed cube mip level > 0 */
+        if (!t->valid || !t->is_cube || t->block_bytes != block_bytes) return;
+        uint32_t max_l = calcMaxMipLevels(t->width, t->height);
+        if ((uint32_t)level >= max_l) return;
+        uint32_t edim = t->width >> (uint32_t)level; if (edim == 0u) edim = 1u;
+        if (w != edim || h != edim) return;
+        if (!ensureCubeMipChainAllocated(t)) return;
+
+        uint32_t off = calcSwizzledMipOffset(t->width, t->height, 0u, block_bytes, (uint32_t)level);
+        uint8_t *dst = (uint8_t *)t->data + (size_t)cube_face * t->cube_face_stride + off;
+        if (data) {
+            if (bw == 1u && bh == 1u) memcpy(dst, data, block_bytes);
+            else swizzleBlocksBC(dst, bw, bh, (const uint8_t *)data, bw, bh, block_bytes);
+        } else {
+            memset(dst, 0, min_src_bytes);
+        }
+        if ((uint32_t)(level + 1) > t->mip_count) t->mip_count = (uint32_t)(level + 1);
+        __sync_synchronize();
+        if (sceGxmTextureInitCube(&t->gxm_tex, t->data, t->gxm_fmt, t->width, t->height, t->mip_count) < 0) {
+            t->mip_count = 1u;
+            sceGxmTextureInitCube(&t->gxm_tex, t->data, t->gxm_fmt, t->width, t->height, 0);
+        }
+        vrenTextureApplyParams(t);
         return;
     }
 
@@ -1029,6 +1302,8 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
     t->is_fbo_target     = false;
     t->is_linear_strided = false;
     t->is_swizzled       = pot; /* Only POT swizzled textures support REPEAT/MIRROR on SGX543 */
+    t->is_cube           = false;
+    t->cube_face_stride  = 0u;
     t->valid             = true;
     g_vren.frame_tex_uploads++;
 
@@ -1130,6 +1405,46 @@ static void downsample2x2(uint8_t *dst, const uint8_t *src, uint32_t sw, uint32_
 }
 
 void glGenerateMipmap(GLenum target) {
+    if (target == GL_TEXTURE_CUBE_MAP) {
+        VrenTextureObj *t = getBoundCubeTexture();
+        if (!t || !t->valid || !t->is_cube || t->bpp == 0u || !t->data) return;
+        uint32_t max_l = calcMaxMipLevels(t->width, t->height);
+        if (max_l <= 1u) return;
+        if (!ensureCubeMipChainAllocated(t)) return;
+
+        uint32_t lv0_bytes = t->width * t->height * t->bpp;
+        uint8_t *buf_a = (uint8_t *)malloc(lv0_bytes);
+        uint8_t *buf_b = (uint8_t *)malloc((lv0_bytes >> 1) + 64u);
+        if (!buf_a || !buf_b) { free(buf_a); free(buf_b); return; }
+
+        for (uint32_t face = 0u; face < 6u; ++face) {
+            uint8_t *face_base = (uint8_t *)t->data + (size_t)face * t->cube_face_stride;
+            deswizzleLevel(buf_a, face_base, t->width, t->height, t->bpp);
+            uint32_t sw = t->width, sh = t->height, off = lv0_bytes;
+            uint8_t *cur_src = buf_a, *cur_dst = buf_b;
+            for (uint32_t l = 1u; l < max_l; ++l) {
+                uint32_t dw = sw >> 1; if (dw == 0u) dw = 1u;
+                uint32_t dh = sh >> 1; if (dh == 0u) dh = 1u;
+                downsample2x2(cur_dst, cur_src, sw, sh, dw, dh, t->bpp, t->gxm_fmt);
+                uint8_t *dst_gpu = face_base + off;
+                if (t->bpp == 2u && dw >= 4u)      swizzleBlock4x4_16(dst_gpu, cur_dst, dw, dh, dw * 2u);
+                else if (t->bpp == 4u && dw >= 4u) swizzleBlock4x4_32(dst_gpu, cur_dst, dw, dh, dw * 4u);
+                else copyRowsToSwizzled(dst_gpu, dw, dh, 0u, 0u, cur_dst, dw, dh, t->bpp, false, 1u);
+                off += dw * dh * t->bpp;
+                sw = dw; sh = dh;
+                uint8_t *tmp = cur_src; cur_src = cur_dst; cur_dst = tmp;
+            }
+        }
+        free(buf_a); free(buf_b);
+        t->mip_count = max_l;
+        __sync_synchronize();
+        if (sceGxmTextureInitCube(&t->gxm_tex, t->data, t->gxm_fmt, t->width, t->height, t->mip_count) < 0) {
+            t->mip_count = 1u;
+            sceGxmTextureInitCube(&t->gxm_tex, t->data, t->gxm_fmt, t->width, t->height, 0);
+        }
+        vrenTextureApplyParams(t);
+        return;
+    }
     if (target != GL_TEXTURE_2D) return;
     VrenTextureObj *t = getBoundTexture();
     if (!t || !t->valid || !t->is_swizzled || t->is_fbo_target || t->bpp == 0u || !t->data) return;
@@ -1191,15 +1506,15 @@ void glGenerateMipmap(GLenum target) {
 }
 
 SceGxmTexture *vrenGetGxmTexture(uint32_t target) {
-    if (target != GL_TEXTURE_2D) return NULL;
-    VrenTextureObj *t = getBoundTexture();
+    VrenTextureObj *t = (target == GL_TEXTURE_CUBE_MAP) ? getBoundCubeTexture()
+                      : (target == GL_TEXTURE_2D)       ? getBoundTexture() : NULL;
     if (!t || !t->valid) return NULL;
     return &t->gxm_tex;
 }
 
 void *vrenGetTexDataPointer(uint32_t target) {
-    if (target != GL_TEXTURE_2D) return NULL;
-    VrenTextureObj *t = getBoundTexture();
+    VrenTextureObj *t = (target == GL_TEXTURE_CUBE_MAP) ? getBoundCubeTexture()
+                      : (target == GL_TEXTURE_2D)       ? getBoundTexture() : NULL;
     if (!t || !t->valid) return NULL;
     return t->data;
 }

@@ -55,8 +55,10 @@ typedef struct VrenTextureObj {
     bool                 is_fbo_target;
     bool                 is_linear_strided;
     bool                 is_swizzled;
+    bool                 is_cube;
     void                *data;
     uint32_t             alloc_bytes;
+    uint32_t             cube_face_stride;
     uint32_t             width;
     uint32_t             height;
     uint32_t             stride_px;
@@ -129,6 +131,7 @@ typedef struct VrenUniformSlot {
     char     name[64];
     bool     is_vertex;
     bool     is_sampler;
+    bool     is_cube;
     bool     direct_f32;    /* True when param maps to contiguous F32 bytes at byte_offset */
     uint32_t byte_offset;   /* Direct byte offset inside v_ubuf_shadow / f_ubuf_shadow     */
     uint32_t component_count;
@@ -261,6 +264,7 @@ typedef struct VrenState {
     GLuint         bound_rbo;
     uint32_t       active_tex_unit;
     GLuint         bound_tex[VREN_MAX_TEX_UNITS];
+    GLuint         bound_tex_cube[VREN_MAX_TEX_UNITS];
     GLuint         active_program;
     VrenAttribState attribs[VREN_MAX_ATTRIBS];
     uint16_t       client_attr_mask;
@@ -316,9 +320,11 @@ typedef struct VrenRuntime {
     /* Pre-built sequential 16-bit index buffer (0..65534) for zero-copy glDrawArrays */
     uint16_t             *seq_idx_u16;
 
-    /* Fallback 1x1 white texture for unbound samplers */
+    /* Fallback 1x1 white textures for unbound samplers */
     SceGxmTexture         fallback_tex;
     void                 *fallback_tex_data;
+    SceGxmTexture         fallback_cube_tex;
+    void                 *fallback_cube_data;
 
     /* Frame / scene tracking */
     bool                  in_scene;

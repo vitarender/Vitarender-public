@@ -129,6 +129,13 @@ uint32_t vrenScratchCapacity(void);
 /* Zero-copy external GPU buffer binding (caller owns memory lifetime via vrenAlloc/vrenFree) */
 void vrenBufferDataExternal(uint32_t target, void *gpu_ptr, uint32_t size);
 
+/* Indexed draw with hardware basevertex offset (avoids rebinding vertex attributes per sub-mesh) */
+void vrenDrawElementsBaseVertex(uint32_t mode, int32_t count, uint32_t type,
+                                const void *indices, uint32_t basevertex);
+
+/* Rebind Stream-0 VBO across all enabled attributes without invalidating patched VP cache */
+void vrenRebindStream0Vbo(uint32_t vbo);
+
 /* Memory inspection */
 uint32_t vrenMemTotal(VrenMemPool pool);
 uint32_t vrenMemFree(VrenMemPool pool);

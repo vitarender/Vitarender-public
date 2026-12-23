@@ -5,6 +5,7 @@
 #include <psp2/audioout.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#include <malloc.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -179,7 +180,7 @@ static GLuint spCreateWordmarkTex(void) {
  * ============================================================================ */
 
 #define SP_AUD_RATE   VREN_SPLASH_AUD_RATE
-#define SP_AUD_CHUNK  512u
+#define SP_AUD_CHUNK  1024u /* Hardware-verified BGM/MAIN grain (21.3 ms/chunk) */
 #define SP_AUD_FRAMES VREN_SPLASH_AUD_FRAMES
 
 typedef struct {
@@ -288,9 +289,14 @@ static int spBootAudioThread(SceSize args, void *argp) {
     (void)args;
     SpAudioState *st = *(SpAudioState **)argp;
 
-    /* Decode entire embedded QOA clip in RAM on Core 1 (~1 ms) while splash shaders compile */
-    int16_t *pcm = (int16_t *)calloc((size_t)SP_AUD_FRAMES * 2u, sizeof(int16_t));
+    /* Decode entire embedded QOA clip into a 64-byte-aligned buffer on Core 1 (~1 ms)
+     * with one trailing silent chunk for click-free DMA drain. */
+    const uint32_t padded_frames = VREN_ALIGN_UP(SP_AUD_FRAMES, SP_AUD_CHUNK);
+    const uint32_t total_frames  = padded_frames + SP_AUD_CHUNK;
+    const size_t   pcm_bytes     = (size_t)total_frames * 2u * sizeof(int16_t);
+    int16_t *pcm = (int16_t *)memalign(64, pcm_bytes);
     if (!pcm) return 0;
+    memset(pcm, 0, pcm_bytes);
 
     uint32_t nframes = spDecodeQoa(k_vren_splash_audio_qoa, VREN_SPLASH_AUD_QOA_SIZE,
                                    pcm, SP_AUD_FRAMES);
@@ -299,35 +305,49 @@ static int spBootAudioThread(SceSize args, void *argp) {
         return 0;
     }
 
-    /* Wait until splash Frame 0 is ready so audio starts tightly synced to visual fade-in */
-    while (st && !st->go && !st->stop) {
-        sceKernelDelayThread(1000);
-    }
-    if (st && st->stop) {
-        free(pcm);
-        return 0;
-    }
-
-    int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, (int)SP_AUD_CHUNK,
+    /* Open port before Frame 0 release; prefer dedicated BGM streaming port (1024, ALC off)
+     * with automatic fallback to MAIN(1024) -> MAIN(512) so port open never fails. */
+    uint32_t chunk = SP_AUD_CHUNK;
+    int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, (int)chunk,
                                    (int)SP_AUD_RATE, SCE_AUDIO_OUT_MODE_STEREO);
+    if (port >= 0) {
+        sceAudioOutSetAlcMode(SCE_AUDIO_ALC_OFF);
+    } else {
+        port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, (int)chunk,
+                                   (int)SP_AUD_RATE, SCE_AUDIO_OUT_MODE_STEREO);
+        if (port < 0) {
+            chunk = 512u;
+            port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, (int)chunk,
+                                       (int)SP_AUD_RATE, SCE_AUDIO_OUT_MODE_STEREO);
+        }
+    }
     if (port < 0) {
         free(pcm);
         return 0;
     }
 
-    int vol = (SCE_AUDIO_VOLUME_0DB * 55) / 100; /* ~-5.2 dB headroom so Vita DAC / capture never clips */
+    int vol = (SCE_AUDIO_VOLUME_0DB * 85) / 100; /* Clean studio level (-5.4 dBFS peak, zero DAC clip) */
     int vols[2] = { vol, vol };
     sceAudioOutSetVolume(port, SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH, vols);
 
-    /* Zero-CPU read-only DMA playback: every chunk is a distinct slice of pcm[] */
-    for (uint32_t base = 0; base + SP_AUD_CHUNK <= SP_AUD_FRAMES; base += SP_AUD_CHUNK) {
+    /* Wait until splash Frame 0 is ready so audio starts tightly synced to visual fade-in */
+    while (st && !st->go && !st->stop) {
+        sceKernelDelayThread(1000);
+    }
+    if (st && st->stop) {
+        sceAudioOutReleasePort(port);
+        free(pcm);
+        return 0;
+    }
+
+    /* Zero-CPU read-only DMA playback: 64-byte-aligned slices */
+    for (uint32_t base = 0; base < padded_frames; base += chunk) {
         if (st && st->stop) break;
         sceAudioOutOutput(port, pcm + base * 2u);
     }
 
-    /* Drain final DMA chunk cleanly without clicks before releasing the port */
-    static const int16_t k_silence[SP_AUD_CHUNK * 2] = { 0 };
-    sceAudioOutOutput(port, k_silence);
+    /* Drain final DMA chunk cleanly with trailing zero chunk before releasing the port */
+    sceAudioOutOutput(port, pcm + padded_frames * 2u);
     sceAudioOutOutput(port, NULL);
 
     sceAudioOutReleasePort(port);

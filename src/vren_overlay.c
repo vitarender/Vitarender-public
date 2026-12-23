@@ -23,7 +23,7 @@
  *   1. Cheats       — Per-game registered cheats / trainer toggles
  *   2. Performance  — Compact, Compact Plus, Full Telemetry, FPS Only
  *   3. Game Options — Target FPS, clocks, texture filter, splash + per-game options
- *   4. Dev Tools    — AI perf recorder, Null-GPU, resource/frame dumps, GPU overrides
+ *   4. Tools        — Save Logs, Screenshot, Reset Min/Max FPS (or Dev Tools if VREN_DEV_TOOLS)
  *
  * Uses a single 256x128 smooth Inter SemiBold (SIL OFL 1.1) alpha atlas
  * so all panels, tabs, sparklines, dividers, and text render in 1 draw call.
@@ -86,11 +86,13 @@ static bool g_restart_modal_open    = false;
 static char g_restart_modal_opt[64] = "";
 static char g_restart_modal_val[64] = "";
 
+#ifdef VREN_DEV_TOOLS
 static VrenCustomItem g_dev_items[VREN_MAX_CUSTOM_ITEMS];
 static int            g_dev_count = 0;
 static bool           g_remember_dev = false;
 static bool           g_saved_dev_has[VREN_MAX_CUSTOM_ITEMS];
 static bool           g_saved_dev_val[VREN_MAX_CUSTOM_ITEMS];
+#endif
 
 static VrenMemCallback g_extra_free_ram_cb = NULL;
 
@@ -186,6 +188,7 @@ static VrenState g_saved_ui_st;
 static bool      g_saved_wire, g_saved_depth_dis, g_saved_opaque, g_saved_null_gpu;
 static int       g_saved_cull_ov;
 
+#ifdef VREN_DEV_TOOLS
 /* Dev Tools: AI 10-second Perf Snapshot Recorder (600 frames) */
 #define PERF_REC_MAX 600
 typedef struct VrenPerfSample {
@@ -208,6 +211,7 @@ static VrenPerfSample *g_perf_samples = NULL;
 static int             g_perf_rec_n   = 0;
 static bool            g_perf_rec_on  = false;
 static uint32_t        g_dump_count   = 0;
+#endif
 
 static const char k_ui_vs[] =
     "uniform float2 u_inv_size;\n"
@@ -335,6 +339,7 @@ static void savePerGameConfig(bool show_toast) {
     if (show_toast) setToast("Settings saved");
 }
 
+#ifdef VREN_DEV_TOOLS
 static void getDevConfigPath(char *out, size_t cap) {
     snprintf(out, cap, "ux0:data/vitarender/%s_dev.ini",
              g_vren.ov.title_id[0] ? g_vren.ov.title_id : "DEFAULT");
@@ -432,6 +437,7 @@ static void loadDevConfig(void) {
         memcpy(g_saved_dev_val, dv, sizeof(dv));
     }
 }
+#endif
 
 /* Detect PS Vita app MAIN RAM quota (256 / 285 / 333 / 365 MB) from app0:sce_sys/param.sfo ATTRIBUTE2 */
 static uint32_t detectSysRamTotalMb(void) {
@@ -562,10 +568,15 @@ void vrenRegisterGameOptionAction(const char *label, VrenItemCallback on_trigger
 }
 
 void vrenRegisterDevSection(const char *title) {
+#ifdef VREN_DEV_TOOLS
     pushCustomItem(g_dev_items, &g_dev_count, title, VREN_ITEM_SECTION, NULL, NULL, 0, 0, 1, NULL, NULL, NULL);
+#else
+    (void)title;
+#endif
 }
 
 void vrenRegisterDevBool(const char *label, bool *val, VrenItemCallback on_change, void *user) {
+#ifdef VREN_DEV_TOOLS
     int idx = g_dev_count;
     pushCustomItem(g_dev_items, &g_dev_count, label, VREN_ITEM_BOOL, val, NULL, 0, 1, 1, NULL, on_change, user);
     if (g_remember_dev && idx < g_dev_count && val && g_saved_dev_has[idx]) {
@@ -575,10 +586,17 @@ void vrenRegisterDevBool(const char *label, bool *val, VrenItemCallback on_chang
             if (on_change) on_change(user);
         }
     }
+#else
+    (void)label; (void)val; (void)on_change; (void)user;
+#endif
 }
 
 void vrenRegisterDevAction(const char *label, VrenItemCallback on_trigger, void *user) {
+#ifdef VREN_DEV_TOOLS
     pushCustomItem(g_dev_items, &g_dev_count, label, VREN_ITEM_ACTION, NULL, NULL, 0, 0, 1, NULL, on_trigger, user);
+#else
+    (void)label; (void)on_trigger; (void)user;
+#endif
 }
 
 void vrenMarkLastItemRequiresRestart(void) {
@@ -604,7 +622,9 @@ void vrenClearMenuItems(void) {
     g_gopt_count    = 0;
     g_last_reg_item = NULL;
     g_restart_modal_open = false;
+#ifdef VREN_DEV_TOOLS
     g_dev_count     = 0;
+#endif
     memset(g_tab_cursor, 0, sizeof(g_tab_cursor));
     memset(g_tab_scroll, 0, sizeof(g_tab_scroll));
 }
@@ -938,7 +958,11 @@ bool vrenSaveSupportLog(char *out_path, size_t out_cap) {
         "MEM: V=%.0f/%uM R=%.0f/%uM S=%uK\n"
         "CNT: d=%u t=%u\n",
         tid,
+#ifdef VREN_DEV_TOOLS
         'D',
+#else
+        'R',
+#endif
         VREN_VERSION_MAJOR, VREN_VERSION_MINOR, VREN_VERSION_PATCH,
         (unsigned)up_s,
         (unsigned)g_vren.fb_width, (unsigned)g_vren.fb_height,
@@ -984,11 +1008,10 @@ bool vrenSaveSupportLog(char *out_path, size_t out_cap) {
     return true;
 }
 
+#ifdef VREN_DEV_TOOLS
 /* --- Dev Tools Diagnostics --- */
 
-
 static void dumpResourcesReport(void) {
-    sceIoMkdir("ux0:data", 0777);
     sceIoMkdir("ux0:data", 0777);
     sceIoMkdir("ux0:data/vitarender", 0777);
     const char *tid = g_vren.ov.title_id[0] ? g_vren.ov.title_id : "VREN";
@@ -1169,6 +1192,7 @@ static void flushPerfRecording(void) {
         setToast(toast);
     }
 }
+#endif /* VREN_DEV_TOOLS */
 
 
 /* --- Overlay Initialization & Shutdown --- */
@@ -1209,7 +1233,9 @@ void vrenOverlayInit(void) {
         VrenMsaaMode want = (VrenMsaaMode)(g_vren.ov.msaa_override - 1);
         vrenGxmApplyMsaaMode(want);
     }
+#ifdef VREN_DEV_TOOLS
     loadDevConfig();
+#endif
 
     if (!g_vren.shacccg_ready) return;
 
@@ -1292,10 +1318,12 @@ void vrenOverlayShutdown(void) {
         sceIoClose(g_vren.ov.dump_fd);
         g_vren.ov.dump_fd = -1;
     }
+#ifdef VREN_DEV_TOOLS
     free(g_perf_samples);
     g_perf_samples = NULL;
     g_perf_rec_on  = false;
     g_perf_rec_n   = 0;
+#endif
     vrenInputSetMenuOpen(false);
     free(g_ui_verts);
     g_ui_verts    = NULL;
@@ -1464,6 +1492,7 @@ void vrenOverlayEndUi(void) {
 /* --- Draw-Call Trace Logger --- */
 
 void vrenOverlayOnDraw(GLenum mode, uint32_t idx_count, uint32_t tris) {
+#ifdef VREN_DEV_TOOLS
     if (g_vren.ov.dump_fd < 0) return;
     GLuint tid = g_vren.st.bound_tex[0];
     uint32_t tw = 0, th = 0;
@@ -1485,6 +1514,9 @@ void vrenOverlayOnDraw(GLenum mode, uint32_t idx_count, uint32_t tris) {
                      g_vren.st.cull_enabled ? 1 : 0, (unsigned)g_vren.st.cull_mode,
                      g_vren.st.attribs[0].vbo_id);
     if (n > 0) sceIoWrite(g_vren.ov.dump_fd, line, (SceSize)n);
+#else
+    (void)mode; (void)idx_count; (void)tris;
+#endif
 }
 
 /* --- Telemetry Sampling --- */
@@ -1507,6 +1539,7 @@ static void updateTelemetry(void) {
     if (ms > g_ms_win_max) g_ms_win_max = ms;
     g_stat_frames++;
 
+#ifdef VREN_DEV_TOOLS
     if (g_perf_rec_on && g_perf_samples && !g_vren.ov.menu_open) {
         if (g_perf_rec_n < PERF_REC_MAX) {
             float cavg = (g_cpu_pct[0] + g_cpu_pct[1] + g_cpu_pct[2] + g_cpu_pct[3]) * 0.25f;
@@ -1531,6 +1564,7 @@ static void updateTelemetry(void) {
             flushPerfRecording();
         }
     }
+#endif
 
     SceUInt64 win_us = now - g_stat_ts_us;
     if (win_us >= 500000ULL) {
@@ -1661,6 +1695,7 @@ static void drawFpsOnlyHud(void) {
     (void)drawSlotRight(cx, y + 2.0f, scale, num_w, fr, fg, fb, num);
 }
 
+#ifdef VREN_DEV_TOOLS
 /* Builds active Dev Tools status text (e.g. "Log:ON  Profile:ON") */
 static bool buildDevStatusString(char *out, size_t cap) {
     out[0] = '\0';
@@ -1706,6 +1741,7 @@ static void drawDevStatusCornerPill(const char *status) {
     float cx = drawSeg(x + 9.0f, y + 2.5f, sc, 1.00f, 0.78f, 0.28f, "DEV  ");
     (void)drawSeg(cx, y + 2.5f, sc, 0.38f, 0.96f, 0.88f, status);
 }
+#endif
 
 static void drawCompactHud(bool is_plus) {
     const float sc   = 0.90f;
@@ -1762,6 +1798,7 @@ static void drawCompactHud(bool is_plus) {
                  + 10.0f + w_bat + 5.0f + w_bpct + 8.0f + w_watt + 8.0f + w_volt + 8.0f + w_time
                  + 10.0f + w_res + 5.0f + w_resv + 8.0f;
 
+#ifdef VREN_DEV_TOOLS
     bool show_dev_row = false;
     char dev_str[128];
     dev_str[0] = '\0';
@@ -1770,6 +1807,9 @@ static void drawCompactHud(bool is_plus) {
     }
 
     int num_rows = 1 + (is_plus ? 1 : 0) + (show_dev_row ? 1 : 0);
+#else
+    int num_rows = 1 + (is_plus ? 1 : 0);
+#endif
     float total_w = (is_plus && row2_w > row1_w) ? row2_w : row1_w;
     if (total_w > (float)g_vren.fb_width - 12.0f) total_w = (float)g_vren.fb_width - 12.0f;
     float total_h = (float)num_rows * barh + (float)(num_rows - 1);
@@ -1930,6 +1970,7 @@ static void drawCompactHud(bool is_plus) {
         next_y = y1 + barh;
     }
 
+#ifdef VREN_DEV_TOOLS
     /* --- Optional 2nd/3rd Row (Bottom HUD): Active Dev Tools Status --- */
     if (show_dev_row) {
         float y2 = next_y + 1.0f;
@@ -1939,6 +1980,9 @@ static void drawCompactHud(bool is_plus) {
         dx = drawDiv(dx, y2, barh);
         (void)drawSeg(dx, y2 + ty, sc, 0.38f, 0.96f, 0.88f, dev_str);
     }
+#else
+    (void)next_y;
+#endif
 }
 
 static void drawFullHud(void) {
@@ -2050,6 +2094,7 @@ enum {
     GOPT_BUILTIN_COUNT
 };
 
+#ifdef VREN_DEV_TOOLS
 enum {
     DEV_SAVE_LOG = 0,
     DEV_REMEMBER,
@@ -2063,6 +2108,14 @@ enum {
     DEV_OPAQUE,
     DEV_BUILTIN_COUNT
 };
+#else
+enum {
+    TOOL_SAVE_LOG = 0,
+    TOOL_TAKE_SHOT,
+    TOOL_RESET_MINMAX,
+    TOOL_BUILTIN_COUNT
+};
+#endif
 
 static inline bool goptHasAutoSection(void) {
     return (g_gopt_count > 0 && g_gopt_items[0].kind != VREN_ITEM_SECTION);
@@ -2073,7 +2126,11 @@ static int getTabItemCount(int tab) {
         case VREN_TAB_CHEATS:       return g_cheat_count;
         case VREN_TAB_PERFORMANCE:  return PERF_BUILTIN_COUNT;
         case VREN_TAB_GAME_OPTIONS: return GOPT_BUILTIN_COUNT + (goptHasAutoSection() ? 1 : 0) + g_gopt_count;
+#ifdef VREN_DEV_TOOLS
         case VREN_TAB_DEV_TOOLS:    return g_dev_count + DEV_BUILTIN_COUNT;
+#else
+        case VREN_TAB_TOOLS:        return TOOL_BUILTIN_COUNT;
+#endif
         default:                    return 0;
     }
 }
@@ -2089,9 +2146,11 @@ static bool isRowSection(int tab, int idx) {
         int cidx = idx - GOPT_BUILTIN_COUNT - auto_sec;
         return (cidx >= 0 && cidx < g_gopt_count && g_gopt_items[cidx].kind == VREN_ITEM_SECTION);
     }
+#ifdef VREN_DEV_TOOLS
     if (tab == VREN_TAB_DEV_TOOLS) {
         return (idx >= 0 && idx < g_dev_count && g_dev_items[idx].kind == VREN_ITEM_SECTION);
     }
+#endif
     return false;
 }
 
@@ -2104,9 +2163,11 @@ static bool isRowRestartRequired(int tab, int idx) {
         int cidx = idx - GOPT_BUILTIN_COUNT - auto_sec;
         return (cidx >= 0 && cidx < g_gopt_count && g_gopt_items[cidx].requires_restart);
     }
+#ifdef VREN_DEV_TOOLS
     if (tab == VREN_TAB_DEV_TOOLS) {
         return (idx >= 0 && idx < g_dev_count && g_dev_items[idx].requires_restart);
     }
+#endif
     return false;
 }
 
@@ -2138,7 +2199,9 @@ static void snapshotCustomArray(VrenCustomItem *arr, int count) {
 static void snapshotRestartItems(void) {
     snapshotCustomArray(g_cheat_items, g_cheat_count);
     snapshotCustomArray(g_gopt_items,  g_gopt_count);
+#ifdef VREN_DEV_TOOLS
     snapshotCustomArray(g_dev_items,   g_dev_count);
+#endif
 }
 
 static void scanRestartArray(const VrenCustomItem *arr, int count, int *changed_count,
@@ -2168,7 +2231,9 @@ static void requestMenuClose(void) {
     const VrenCustomItem *last = NULL;
     scanRestartArray(g_cheat_items, g_cheat_count, &changed, &last);
     scanRestartArray(g_gopt_items,  g_gopt_count,  &changed, &last);
+#ifdef VREN_DEV_TOOLS
     scanRestartArray(g_dev_items,   g_dev_count,   &changed, &last);
+#endif
     if (changed == 1 && last) {
         char val[64];
         bool dummy = false;
@@ -2328,6 +2393,7 @@ static void applyMenuAction(int tab, int idx, int dir) {
         return;
     }
 
+#ifdef VREN_DEV_TOOLS
     if (tab == VREN_TAB_DEV_TOOLS) {
         if (idx < g_dev_count) {
             adjustCustomItem(&g_dev_items[idx], dir);
@@ -2414,6 +2480,45 @@ static void applyMenuAction(int tab, int idx, int dir) {
             default: break;
         }
     }
+#else
+    if (tab == VREN_TAB_TOOLS) {
+        switch (idx) {
+            case TOOL_SAVE_LOG: {
+                g_vren.ov.live_log_enabled = !g_vren.ov.live_log_enabled;
+                if (g_vren.ov.live_log_enabled) {
+                    if (liveLogStart()) {
+                        savePerGameConfig(false);
+                        const char *tid = g_vren.ov.title_id[0] ? g_vren.ov.title_id : "APP";
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "Live logs ON -> logs/%s_logs.txt", tid);
+                        setToast(msg);
+                    } else {
+                        g_vren.ov.live_log_enabled = false;
+                        setToast("Failed to save logs");
+                    }
+                } else {
+                    savePerGameConfig(false);
+                    liveLogStop();
+                    setToast("Live logs OFF");
+                }
+                break;
+            }
+            case TOOL_TAKE_SHOT:
+                g_vren.ov.shot_delay = 2; /* Wait 2 frames so menu clears from front_buf */
+                g_vren.ov.menu_open  = false;
+                vrenInputSetMenuOpen(false);
+                break;
+            case TOOL_RESET_MINMAX:
+                g_fps_min = g_fps;
+                g_fps_max = g_fps;
+                g_win_fps_min = 999.0f;
+                g_win_fps_max = 0.0f;
+                setToast("Min/Max FPS reset");
+                break;
+            default: break;
+        }
+    }
+#endif
 }
 
 static void getRowLabelAndValue(int tab, int idx, char *label, size_t lcap,
@@ -2426,7 +2531,9 @@ static void getRowLabelAndValue(int tab, int idx, char *label, size_t lcap,
     static const char *k_clk[]    = { "App Default", "Balanced (333/166)", "Max (444/222)" };
     static const char *k_msaa[]   = { "App Default", "Off (1x)", "2x MSAA", "4x MSAA" };
     static const char *k_filt[]   = { "App Default", "Force Linear", "Force Nearest" };
+#ifdef VREN_DEV_TOOLS
     static const char *k_cull[]   = { "App Default", "No Culling", "Flip CW/CCW" };
+#endif
 
     *is_active = false;
     label[0] = '\0';
@@ -2552,6 +2659,7 @@ static void getRowLabelAndValue(int tab, int idx, char *label, size_t lcap,
         return;
     }
 
+#ifdef VREN_DEV_TOOLS
     if (tab == VREN_TAB_DEV_TOOLS) {
         if (idx < g_dev_count) {
             snprintf(label, lcap, "%s", g_dev_items[idx].label);
@@ -2615,6 +2723,26 @@ static void getRowLabelAndValue(int tab, int idx, char *label, size_t lcap,
             default: break;
         }
     }
+#else
+    if (tab == VREN_TAB_TOOLS) {
+        switch (idx) {
+            case TOOL_SAVE_LOG:
+                snprintf(label, lcap, "Save Logs");
+                snprintf(val, vcap, "%s", g_vren.ov.live_log_enabled ? "[X] ON" : "[ ] OFF");
+                *is_active = g_vren.ov.live_log_enabled;
+                break;
+            case TOOL_TAKE_SHOT:
+                snprintf(label, lcap, "Take Screenshot Now (JPG)");
+                snprintf(val, vcap, "[Run]");
+                break;
+            case TOOL_RESET_MINMAX:
+                snprintf(label, lcap, "Reset Min / Max FPS");
+                snprintf(val, vcap, "[Run]");
+                break;
+            default: break;
+        }
+    }
+#endif
 }
 
 static void pollMenuInput(void) {
@@ -2775,7 +2903,11 @@ static void drawInGameMenu(void) {
         "Cheats",
         "Performance",
         "Game Options",
+#ifdef VREN_DEV_TOOLS
         "Dev Tools"
+#else
+        "Tools"
+#endif
     };
 
     const float fb_w = (float)g_vren.fb_width;
@@ -3002,6 +3134,7 @@ void vrenOverlayRender(void) {
         }
     }
 
+#ifdef VREN_DEV_TOOLS
     if (g_vren.ov.dump_active && g_vren.ov.dump_fd >= 0) {
         sceIoClose(g_vren.ov.dump_fd);
         g_vren.ov.dump_fd     = -1;
@@ -3014,8 +3147,7 @@ void vrenOverlayRender(void) {
     if (g_vren.ov.dump_next_frame) {
         g_vren.ov.dump_next_frame = false;
         sceIoMkdir("ux0:data", 0777);
-        sceIoMkdir("ux0:data", 0777);
-    sceIoMkdir("ux0:data/vitarender", 0777);
+        sceIoMkdir("ux0:data/vitarender", 0777);
         const char *tid = g_vren.ov.title_id[0] ? g_vren.ov.title_id : "VREN";
         char path[128];
         snprintf(path, sizeof(path), "ux0:data/vitarender/frame_dump_%s.txt", tid);
@@ -3031,6 +3163,7 @@ void vrenOverlayRender(void) {
             setToast("Frame dump failed");
         }
     }
+#endif
 
     updateTelemetry();
     pollMenuInput();
@@ -3038,9 +3171,11 @@ void vrenOverlayRender(void) {
 
     bool need_draw = (g_vren.ov.hud_mode != 0) || g_vren.ov.menu_open ||
                      (g_toast_frames > 0) || (g_shot_flash_frames > 0);
+#ifdef VREN_DEV_TOOLS
     char dev_status[128];
     bool has_dev_status = buildDevStatusString(dev_status, sizeof(dev_status));
     if (g_perf_rec_on || has_dev_status) need_draw = true;
+#endif
     if (!need_draw) {
         g_hud_rect_valid = false;
         return;
@@ -3067,6 +3202,7 @@ void vrenOverlayRender(void) {
         g_shot_flash_frames--;
     }
 
+#ifdef VREN_DEV_TOOLS
     if (has_dev_status && !devStatusAttachedToBottomHud()) {
         drawDevStatusCornerPill(dev_status);
     }
@@ -3079,6 +3215,7 @@ void vrenOverlayRender(void) {
         vrenOverlayDrawRect(rx, ry, rw, 24.0f, 0.45f, 0.05f, 0.08f, 0.90f);
         vrenOverlayDrawText(rx + 9.0f, ry + 3.0f, 0.90f, 1.0f, 0.90f, 0.90f, 1.0f, rec);
     }
+#endif
 
     if (g_vren.ov.menu_open) {
         drawInGameMenu();
