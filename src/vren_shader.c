@@ -816,7 +816,10 @@ void glUseProgram(GLuint program) {
         g_vren.st.last_error = GL_INVALID_VALUE;
         return;
     }
-    g_vren.st.active_program = program;
+    if (g_vren.st.active_program != program) {
+        vrenBatchFlushIfPending();
+        g_vren.st.active_program = program;
+    }
 }
 
 void glGetProgramiv(GLuint program, GLenum pname, GLint *params) {

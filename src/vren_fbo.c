@@ -344,6 +344,7 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
     if (target != GL_FRAMEBUFFER || framebuffer >= VREN_MAX_FBOS) return;
     if (g_vren.st.bound_fbo == framebuffer) return;
 
+    vrenBatchFlushIfPending();
     /* Switching render target requires finishing the active GXM scene */
     if (g_vren.in_scene) {
         vrenGxmEndCurrentScene();
@@ -361,6 +362,7 @@ void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, 
     if (fid == 0 || fid >= VREN_MAX_FBOS || !g_vren.fbos[fid].used) return;
     if (g_vren.fbos[fid].color_tex == texture) return;
 
+    vrenBatchFlushIfPending();
     if (g_vren.in_scene && g_vren.scene_fbo == fid) {
         vrenGxmEndCurrentScene();
     }
@@ -381,6 +383,7 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
     if (fid == 0 || fid >= VREN_MAX_FBOS || !g_vren.fbos[fid].used) return;
     if (g_vren.fbos[fid].depth_rbo == renderbuffer) return;
 
+    vrenBatchFlushIfPending();
     if (g_vren.in_scene && g_vren.scene_fbo == fid) {
         vrenGxmEndCurrentScene();
     }

@@ -93,6 +93,7 @@ void vrenDefaultConfig(VrenConfig *cfg) {
     cfg->theme_color_rgb        = 0x38B6FFu;
     cfg->enable_shader_cache    = true;
     cfg->fbo_msaa               = true;
+    cfg->enable_auto_batch      = false;
 }
 
 bool vrenGxmInit(const VrenConfig *cfg) {
@@ -467,6 +468,7 @@ void vrenGxmGetActiveTargetSize(uint32_t *out_w, uint32_t *out_h, bool *out_is_f
 }
 
 void vrenGxmEndCurrentScene(void) {
+    vrenBatchFlushIfPending();
     if (!g_vren.in_scene || !g_vren.gxm_ctx) return;
     sceGxmEndScene(g_vren.gxm_ctx, NULL, NULL);
     g_vren.in_scene            = false;
@@ -540,6 +542,7 @@ void vrenGxmEnsureScene(void) {
 void vrenGxmShutdown(void) {
     if (!g_vren.gxm_ctx) return;
 
+    vrenBatchShutdown();
     if (g_vren.in_scene) {
         sceGxmEndScene(g_vren.gxm_ctx, NULL, NULL);
         g_vren.in_scene = false;
@@ -637,6 +640,7 @@ bool vrenInit(const VrenConfig *user_cfg) {
     if (user_cfg) cfg = *user_cfg;
     else          vrenDefaultConfig(&cfg);
     g_vren.cfg = cfg;
+    g_vren.batch_enabled = cfg.enable_auto_batch;
 
     /* Resolve app title ID early so persistent disk .gxp shader cache uses <TITLEID> immediately */
     if (sceAppMgrAppParamGetString(0, 12, g_vren.ov.title_id, sizeof(g_vren.ov.title_id)) < 0 ||
@@ -703,6 +707,7 @@ void vrenSetWaitVblank(bool enable) {
 void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
     if (!g_vren.initialized) return;
 
+    vrenBatchFlushIfPending();
     if (g_vren.in_scene && g_vren.scene_fbo != 0) {
         vrenGxmEndCurrentScene();
     }
@@ -719,6 +724,7 @@ void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
         vrenOverlayRender();
     }
 
+    vrenBatchFlushIfPending();
     sceGxmPadHeartbeat(&g_vren.fb_surface[g_vren.back_buf], g_vren.fb_sync[g_vren.back_buf]);
     sceGxmEndScene(g_vren.gxm_ctx, NULL, NULL);
     g_vren.in_scene            = false;

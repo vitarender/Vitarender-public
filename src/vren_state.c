@@ -439,22 +439,22 @@ void vrenStateApplyToGxm(void) {
 void glEnable(GLenum cap) {
     switch (cap) {
         case GL_DEPTH_TEST:
-            if (!g_vren.st.depth_test) { g_vren.st.depth_test = true; g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH; }
+            if (!g_vren.st.depth_test) { vrenBatchFlushIfPending(); g_vren.st.depth_test = true; g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH; }
             break;
         case GL_STENCIL_TEST:
-            if (!g_vren.st.stencil_test) { g_vren.st.stencil_test = true; g_vren.st.dirty_mask |= VREN_DIRTY_STENCIL; }
+            if (!g_vren.st.stencil_test) { vrenBatchFlushIfPending(); g_vren.st.stencil_test = true; g_vren.st.dirty_mask |= VREN_DIRTY_STENCIL; }
             break;
         case GL_CULL_FACE:
-            if (!g_vren.st.cull_enabled) { g_vren.st.cull_enabled = true; g_vren.st.dirty_mask |= VREN_DIRTY_CULL; }
+            if (!g_vren.st.cull_enabled) { vrenBatchFlushIfPending(); g_vren.st.cull_enabled = true; g_vren.st.dirty_mask |= VREN_DIRTY_CULL; }
             break;
         case GL_BLEND:
-            if (!g_vren.st.blend_enabled) { g_vren.st.blend_enabled = true; g_vren.st.blend_dirty = true; }
+            if (!g_vren.st.blend_enabled) { vrenBatchFlushIfPending(); g_vren.st.blend_enabled = true; g_vren.st.blend_dirty = true; }
             break;
         case GL_SCISSOR_TEST:
-            if (!g_vren.st.scissor_enabled) { g_vren.st.scissor_enabled = true; g_vren.st.dirty_mask |= VREN_DIRTY_SCISSOR; }
+            if (!g_vren.st.scissor_enabled) { vrenBatchFlushIfPending(); g_vren.st.scissor_enabled = true; g_vren.st.dirty_mask |= VREN_DIRTY_SCISSOR; }
             break;
         case GL_POLYGON_OFFSET_FILL:
-            if (!g_vren.st.poly_offset_enabled) { g_vren.st.poly_offset_enabled = true; g_vren.st.dirty_mask |= VREN_DIRTY_BIAS; }
+            if (!g_vren.st.poly_offset_enabled) { vrenBatchFlushIfPending(); g_vren.st.poly_offset_enabled = true; g_vren.st.dirty_mask |= VREN_DIRTY_BIAS; }
             break;
         default: break;
     }
@@ -463,22 +463,22 @@ void glEnable(GLenum cap) {
 void glDisable(GLenum cap) {
     switch (cap) {
         case GL_DEPTH_TEST:
-            if (g_vren.st.depth_test) { g_vren.st.depth_test = false; g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH; }
+            if (g_vren.st.depth_test) { vrenBatchFlushIfPending(); g_vren.st.depth_test = false; g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH; }
             break;
         case GL_STENCIL_TEST:
-            if (g_vren.st.stencil_test) { g_vren.st.stencil_test = false; g_vren.st.dirty_mask |= VREN_DIRTY_STENCIL; }
+            if (g_vren.st.stencil_test) { vrenBatchFlushIfPending(); g_vren.st.stencil_test = false; g_vren.st.dirty_mask |= VREN_DIRTY_STENCIL; }
             break;
         case GL_CULL_FACE:
-            if (g_vren.st.cull_enabled) { g_vren.st.cull_enabled = false; g_vren.st.dirty_mask |= VREN_DIRTY_CULL; }
+            if (g_vren.st.cull_enabled) { vrenBatchFlushIfPending(); g_vren.st.cull_enabled = false; g_vren.st.dirty_mask |= VREN_DIRTY_CULL; }
             break;
         case GL_BLEND:
-            if (g_vren.st.blend_enabled) { g_vren.st.blend_enabled = false; g_vren.st.blend_dirty = true; }
+            if (g_vren.st.blend_enabled) { vrenBatchFlushIfPending(); g_vren.st.blend_enabled = false; g_vren.st.blend_dirty = true; }
             break;
         case GL_SCISSOR_TEST:
-            if (g_vren.st.scissor_enabled) { g_vren.st.scissor_enabled = false; g_vren.st.dirty_mask |= VREN_DIRTY_SCISSOR; }
+            if (g_vren.st.scissor_enabled) { vrenBatchFlushIfPending(); g_vren.st.scissor_enabled = false; g_vren.st.dirty_mask |= VREN_DIRTY_SCISSOR; }
             break;
         case GL_POLYGON_OFFSET_FILL:
-            if (g_vren.st.poly_offset_enabled) { g_vren.st.poly_offset_enabled = false; g_vren.st.dirty_mask |= VREN_DIRTY_BIAS; }
+            if (g_vren.st.poly_offset_enabled) { vrenBatchFlushIfPending(); g_vren.st.poly_offset_enabled = false; g_vren.st.dirty_mask |= VREN_DIRTY_BIAS; }
             break;
         default: break;
     }
@@ -543,6 +543,7 @@ void glPixelStorei(GLenum pname, GLint param) {
 void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
     if (g_vren.st.vp_x == x && g_vren.st.vp_y == y &&
         g_vren.st.vp_w == width && g_vren.st.vp_h == height) return;
+    vrenBatchFlushIfPending();
     g_vren.st.vp_x = x;
     g_vren.st.vp_y = y;
     g_vren.st.vp_w = width;
@@ -553,6 +554,7 @@ void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
 void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
     if (g_vren.st.sc_x == x && g_vren.st.sc_y == y &&
         g_vren.st.sc_w == width && g_vren.st.sc_h == height) return;
+    vrenBatchFlushIfPending();
     g_vren.st.sc_x = x;
     g_vren.st.sc_y = y;
     g_vren.st.sc_w = width;
@@ -561,6 +563,8 @@ void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
 }
 
 void glDepthRangef(GLclampf zNear, GLclampf zFar) {
+    if (g_vren.st.depth_near == zNear && g_vren.st.depth_far == zFar) return;
+    vrenBatchFlushIfPending();
     g_vren.st.depth_near = zNear;
     g_vren.st.depth_far  = zFar;
     g_vren.st.dirty_mask |= VREN_DIRTY_VIEWPORT;
@@ -568,6 +572,7 @@ void glDepthRangef(GLclampf zNear, GLclampf zFar) {
 
 void glDepthFunc(GLenum func) {
     if (g_vren.st.depth_func == func) return;
+    vrenBatchFlushIfPending();
     g_vren.st.depth_func = func;
     g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH;
 }
@@ -575,12 +580,14 @@ void glDepthFunc(GLenum func) {
 void glDepthMask(GLboolean flag) {
     bool m = (flag != GL_FALSE);
     if (g_vren.st.depth_mask == m) return;
+    vrenBatchFlushIfPending();
     g_vren.st.depth_mask = m;
     g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH;
 }
 
 void glStencilFunc(GLenum func, GLint ref, GLuint mask) {
     if (g_vren.st.stencil_func == func && g_vren.st.stencil_ref == ref && g_vren.st.stencil_mask == mask) return;
+    vrenBatchFlushIfPending();
     g_vren.st.stencil_func = func;
     g_vren.st.stencil_ref  = ref;
     g_vren.st.stencil_mask = mask;
@@ -589,6 +596,7 @@ void glStencilFunc(GLenum func, GLint ref, GLuint mask) {
 
 void glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass) {
     if (g_vren.st.stencil_sfail == sfail && g_vren.st.stencil_dpfail == dpfail && g_vren.st.stencil_dppass == dppass) return;
+    vrenBatchFlushIfPending();
     g_vren.st.stencil_sfail  = sfail;
     g_vren.st.stencil_dpfail = dpfail;
     g_vren.st.stencil_dppass = dppass;
@@ -597,6 +605,7 @@ void glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass) {
 
 void glStencilMask(GLuint mask) {
     if (g_vren.st.stencil_wmask == mask) return;
+    vrenBatchFlushIfPending();
     g_vren.st.stencil_wmask = mask;
     g_vren.st.dirty_mask   |= VREN_DIRTY_STENCIL;
 }
@@ -608,6 +617,7 @@ void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
     if (b) m |= SCE_GXM_COLOR_MASK_B;
     if (a) m |= SCE_GXM_COLOR_MASK_A;
     if (g_vren.st.color_mask != m) {
+        vrenBatchFlushIfPending();
         g_vren.st.color_mask  = m;
         g_vren.st.blend_dirty = true;
     }
@@ -615,12 +625,14 @@ void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
 
 void glCullFace(GLenum mode) {
     if (g_vren.st.cull_mode == mode) return;
+    vrenBatchFlushIfPending();
     g_vren.st.cull_mode = mode;
     g_vren.st.dirty_mask |= VREN_DIRTY_CULL;
 }
 
 void glFrontFace(GLenum mode) {
     if (g_vren.st.front_face == mode) return;
+    vrenBatchFlushIfPending();
     g_vren.st.front_face = mode;
     g_vren.st.dirty_mask |= VREN_DIRTY_CULL;
 }
@@ -628,11 +640,14 @@ void glFrontFace(GLenum mode) {
 void glPolygonMode(GLenum face, GLenum mode) {
     (void)face;
     if (g_vren.st.polygon_mode == mode) return;
+    vrenBatchFlushIfPending();
     g_vren.st.polygon_mode = mode;
     g_vren.st.dirty_mask |= VREN_DIRTY_POLY;
 }
 
 void glPolygonOffset(GLfloat factor, GLfloat units) {
+    if (g_vren.st.poly_offset_factor == factor && g_vren.st.poly_offset_units == units) return;
+    vrenBatchFlushIfPending();
     g_vren.st.poly_offset_factor = factor;
     g_vren.st.poly_offset_units  = units;
     g_vren.st.dirty_mask |= VREN_DIRTY_BIAS;
@@ -641,6 +656,7 @@ void glPolygonOffset(GLfloat factor, GLfloat units) {
 void glLineWidth(GLfloat width) {
     if (width <= 0.0f) { g_vren.st.last_error = GL_INVALID_VALUE; return; }
     if (g_vren.st.line_width == width) return;
+    vrenBatchFlushIfPending();
     g_vren.st.line_width = width;
     g_vren.st.dirty_mask |= VREN_DIRTY_POLY;
 }
@@ -648,6 +664,7 @@ void glLineWidth(GLfloat width) {
 void glPointSize(GLfloat size) {
     if (size <= 0.0f) { g_vren.st.last_error = GL_INVALID_VALUE; return; }
     if (g_vren.st.point_size == size) return;
+    vrenBatchFlushIfPending();
     g_vren.st.point_size = size;
     g_vren.st.dirty_mask |= VREN_DIRTY_POLY;
 }
@@ -655,6 +672,7 @@ void glPointSize(GLfloat size) {
 void glBlendFunc(GLenum sfactor, GLenum dfactor) {
     if (g_vren.st.blend_src_rgb == sfactor && g_vren.st.blend_dst_rgb == dfactor &&
         g_vren.st.blend_src_a == sfactor && g_vren.st.blend_dst_a == dfactor) return;
+    vrenBatchFlushIfPending();
     g_vren.st.blend_src_rgb = g_vren.st.blend_src_a = sfactor;
     g_vren.st.blend_dst_rgb = g_vren.st.blend_dst_a = dfactor;
     g_vren.st.blend_dirty = true;
@@ -663,6 +681,7 @@ void glBlendFunc(GLenum sfactor, GLenum dfactor) {
 void glBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha) {
     if (g_vren.st.blend_src_rgb == srcRGB && g_vren.st.blend_dst_rgb == dstRGB &&
         g_vren.st.blend_src_a == srcAlpha && g_vren.st.blend_dst_a == dstAlpha) return;
+    vrenBatchFlushIfPending();
     g_vren.st.blend_src_rgb = srcRGB;
     g_vren.st.blend_dst_rgb = dstRGB;
     g_vren.st.blend_src_a   = srcAlpha;
@@ -672,12 +691,14 @@ void glBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum d
 
 void glBlendEquation(GLenum mode) {
     if (g_vren.st.blend_eq_rgb == mode && g_vren.st.blend_eq_a == mode) return;
+    vrenBatchFlushIfPending();
     g_vren.st.blend_eq_rgb = g_vren.st.blend_eq_a = mode;
     g_vren.st.blend_dirty  = true;
 }
 
 void glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha) {
     if (g_vren.st.blend_eq_rgb == modeRGB && g_vren.st.blend_eq_a == modeAlpha) return;
+    vrenBatchFlushIfPending();
     g_vren.st.blend_eq_rgb = modeRGB;
     g_vren.st.blend_eq_a   = modeAlpha;
     g_vren.st.blend_dirty  = true;
@@ -708,6 +729,7 @@ void glFinish(void) {
 }
 
 void glFlush(void) {
+    vrenBatchFlushIfPending();
     /* Immediate SceGxm context submits per scene */
 }
 
@@ -817,20 +839,23 @@ static inline void writeShadowUniform(VrenProgramObj *p, VrenUniformSlot *u,
 {
     uint8_t *shadow = u->is_vertex ? p->v_ubuf_shadow : p->f_ubuf_shadow;
     if (!shadow) return;
+    bool has_batch     = (g_vren.batch_idx_count != 0u);
     bool already_dirty = u->is_vertex ? p->v_ubuf_dirty : p->f_ubuf_dirty;
     if (u->direct_f32) {
         uint8_t *dst = shadow + u->byte_offset + comp_offset * 4u;
         if (float_count == 4u) {
             uint32x4_t sv = vld1q_u32((const uint32_t *)src);
-            if (!already_dirty) {
+            if (!already_dirty || has_batch) {
                 uint32x4_t dv = vld1q_u32((const uint32_t *)dst);
                 uint32x4_t diff = veorq_u32(sv, dv);
                 uint32x2_t folded = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
                 if ((vget_lane_u32(folded, 0) | vget_lane_u32(folded, 1)) == 0u) return;
             }
+            if (has_batch) vrenFlushBatch();
             vst1q_u32((uint32_t *)dst, sv);
         } else if (float_count == 16u) {
-            if (!already_dirty && memcmp(dst, src, 64u) == 0) return;
+            if ((!already_dirty || has_batch) && memcmp(dst, src, 64u) == 0) return;
+            if (has_batch) vrenFlushBatch();
             uint32x4_t q0 = vld1q_u32((const uint32_t *)src + 0);
             uint32x4_t q1 = vld1q_u32((const uint32_t *)src + 4);
             uint32x4_t q2 = vld1q_u32((const uint32_t *)src + 8);
@@ -842,20 +867,23 @@ static inline void writeShadowUniform(VrenProgramObj *p, VrenUniformSlot *u,
         } else if (float_count == 1u) {
             uint32_t sv;
             memcpy(&sv, src, 4u);
-            if (!already_dirty) {
+            if (!already_dirty || has_batch) {
                 uint32_t dv;
                 memcpy(&dv, dst, 4u);
                 if (sv == dv) return;
             }
+            if (has_batch) vrenFlushBatch();
             memcpy(dst, &sv, 4u);
         } else {
             uint32_t bytes = float_count * 4u;
             /* Large uniform blocks (e.g. D3D9 VS constant banks) almost always changed;
              * skip redundant memcmp and copy directly with 64B NEON bursts. */
             if (bytes < 64u) {
-                if (!already_dirty && memcmp(dst, src, bytes) == 0) return;
+                if ((!already_dirty || has_batch) && memcmp(dst, src, bytes) == 0) return;
+                if (has_batch) vrenFlushBatch();
                 memcpy(dst, src, bytes);
             } else {
+                if (has_batch) vrenFlushBatch();
                 uint8_t       *d8 = (uint8_t *)dst;
                 const uint8_t *s8 = (const uint8_t *)src;
                 uint32_t rem = bytes;
@@ -878,6 +906,7 @@ static inline void writeShadowUniform(VrenProgramObj *p, VrenUniformSlot *u,
             }
         }
     } else {
+        if (has_batch) vrenFlushBatch();
         sceGxmSetUniformDataF(shadow, u->param, comp_offset, float_count, src);
     }
     if (u->is_vertex) p->v_ubuf_dirty = true;
@@ -889,7 +918,11 @@ void glUniform1i(GLint location, GLint v0) {
     VrenProgramObj *p = getActiveProgAndSlot(location, &u);
     if (!p) return;
     if (u->is_sampler) {
-        u->sampler_unit = (v0 >= 0 && v0 < VREN_MAX_TEX_UNITS) ? v0 : 0;
+        int unit = (v0 >= 0 && v0 < VREN_MAX_TEX_UNITS) ? v0 : 0;
+        if (u->sampler_unit != unit) {
+            vrenBatchFlushIfPending();
+            u->sampler_unit = unit;
+        }
     } else if (u->total_floats >= 1u) {
         float fv = (float)v0;
         writeShadowUniform(p, u, 0u, 1u, &fv);
@@ -1533,6 +1566,199 @@ static void *stageLineIndices(GLenum mode, const void *src, GLenum type,
     return dst;
 }
 
+/* --- Optional Client-Array Auto-Batcher (off by default; zero cost when disabled) --- */
+
+#define VREN_BATCH_MAX_VERTS   4096u
+#define VREN_BATCH_MAX_INDICES 12288u
+#define VREN_BATCH_MAX_STRIDE  64u
+
+void vrenSetAutoBatching(bool enable) {
+    if (!enable && g_vren.batch_idx_count != 0u) {
+        vrenFlushBatch();
+    }
+    g_vren.batch_enabled = enable;
+}
+
+void vrenBatchShutdown(void) {
+    g_vren.batch_idx_count = 0u;
+    g_vren.batch_vtx_count = 0u;
+    free(g_vren.batch_verts);
+    free(g_vren.batch_indices);
+    g_vren.batch_verts   = NULL;
+    g_vren.batch_indices = NULL;
+}
+
+void vrenFlushBatch(void) {
+    uint32_t nidx = g_vren.batch_idx_count;
+    if (nidx == 0u) return;
+
+    uint32_t nvtx   = g_vren.batch_vtx_count;
+    uint32_t stride = g_vren.batch_stride;
+    uint16_t mask   = g_vren.batch_attr_mask;
+    GLuint   bprog  = g_vren.batch_prog;
+
+    g_vren.batch_idx_count = 0u;
+    g_vren.batch_vtx_count = 0u;
+
+    if (!g_vren.batch_verts || !g_vren.batch_indices || bprog == 0 || nvtx == 0u) return;
+
+    uint16_t *gpu_idx = (uint16_t *)vrenAllocScratch(nidx * sizeof(uint16_t), 4u);
+    if (!gpu_idx) return;
+    memcpy(gpu_idx, g_vren.batch_indices, nidx * sizeof(uint16_t));
+
+    VrenAttribState saved_attrs[VREN_MAX_ATTRIBS];
+    memcpy(saved_attrs, g_vren.st.attribs, sizeof(saved_attrs));
+    uint16_t saved_client_mask = g_vren.st.client_attr_mask;
+    GLuint   saved_prog        = g_vren.st.active_program;
+
+    g_vren.st.active_program   = bprog;
+    g_vren.st.client_attr_mask = mask;
+    for (uint32_t loc = 0u; loc < VREN_MAX_ATTRIBS; ++loc) {
+        VrenAttribState *a = &g_vren.st.attribs[loc];
+        if (mask & (uint16_t)(1u << loc)) {
+            a->enabled    = true;
+            a->size       = (GLint)g_vren.batch_attr_size[loc];
+            a->type       = g_vren.batch_attr_type[loc];
+            a->normalized = g_vren.batch_attr_norm[loc];
+            a->stride     = (GLsizei)stride;
+            a->eff_stride = stride;
+            a->gxm_fmt    = (uint8_t)mapAttribFormat(a->type, a->normalized);
+            a->pointer    = g_vren.batch_verts + g_vren.batch_attr_off[loc];
+            a->vbo_id     = 0u;
+        } else {
+            a->enabled = false;
+        }
+    }
+    g_vren.st.attrib_layout_dirty = true;
+
+    submitDraw(GL_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, gpu_idx, nidx, 0u, nvtx);
+
+    memcpy(g_vren.st.attribs, saved_attrs, sizeof(saved_attrs));
+    g_vren.st.client_attr_mask    = saved_client_mask;
+    g_vren.st.active_program      = saved_prog;
+    g_vren.st.attrib_layout_dirty = true;
+}
+
+static bool tryBatchDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    if (!g_vren.batch_enabled || count < 3) return false;
+    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) return false;
+
+    GLuint pid = g_vren.st.active_program;
+    if (pid == 0 || pid >= VREN_MAX_PROGRAMS || !g_vren.programs[pid].linked) return false;
+
+    uint32_t nv   = (uint32_t)count;
+    uint32_t nidx = (mode == GL_TRIANGLES) ? nv : ((nv - 2u) * 3u);
+    if (nv > VREN_BATCH_MAX_VERTS || nidx > VREN_BATCH_MAX_INDICES) return false;
+
+    VrenProgramObj *prog = &g_vren.programs[pid];
+    uint32_t  stride   = 0u;
+    uintptr_t min_ptr  = UINTPTR_MAX;
+    uint16_t  amask    = 0u;
+
+    for (uint32_t i = 0u; i < prog->reflected_attr_count; ++i) {
+        uint32_t loc = prog->reflected_attrs[i].loc;
+        const VrenAttribState *a = &g_vren.st.attribs[loc];
+        if (!a->enabled) continue;
+        if (a->vbo_id != 0u || !a->pointer) return false;
+        if (stride != 0u && a->eff_stride != stride) return false;
+        stride = a->eff_stride;
+        uintptr_t p = (uintptr_t)a->pointer;
+        if (p < min_ptr) min_ptr = p;
+        amask |= (uint16_t)(1u << loc);
+    }
+    if (amask == 0u || stride == 0u || stride > VREN_BATCH_MAX_STRIDE || (stride & 3u) != 0u) {
+        return false;
+    }
+
+    uint8_t   asize[VREN_MAX_ATTRIBS];
+    uint16_t  aoff[VREN_MAX_ATTRIBS];
+    GLenum    atype[VREN_MAX_ATTRIBS];
+    GLboolean anorm[VREN_MAX_ATTRIBS];
+    for (uint32_t loc = 0u; loc < VREN_MAX_ATTRIBS; ++loc) {
+        if (!(amask & (uint16_t)(1u << loc))) continue;
+        const VrenAttribState *a = &g_vren.st.attribs[loc];
+        uintptr_t off = (uintptr_t)a->pointer - min_ptr;
+        uint32_t  ab  = (uint32_t)a->size * glTypeSize(a->type);
+        if (off + ab > stride) return false;
+        asize[loc] = (uint8_t)a->size;
+        aoff[loc]  = (uint16_t)off;
+        atype[loc] = a->type;
+        anorm[loc] = a->normalized;
+    }
+
+    if (!g_vren.batch_verts) {
+        g_vren.batch_verts   = (uint8_t *)malloc(VREN_BATCH_MAX_VERTS * VREN_BATCH_MAX_STRIDE);
+        g_vren.batch_indices = (uint16_t *)malloc(VREN_BATCH_MAX_INDICES * sizeof(uint16_t));
+        if (!g_vren.batch_verts || !g_vren.batch_indices) {
+            vrenBatchShutdown();
+            return false;
+        }
+    }
+
+    if (g_vren.batch_idx_count != 0u) {
+        bool layout_same = (g_vren.batch_prog == pid &&
+                            g_vren.batch_stride == stride &&
+                            g_vren.batch_attr_mask == amask);
+        if (layout_same) {
+            for (uint32_t loc = 0u; loc < VREN_MAX_ATTRIBS; ++loc) {
+                if (!(amask & (uint16_t)(1u << loc))) continue;
+                if (g_vren.batch_attr_size[loc] != asize[loc] ||
+                    g_vren.batch_attr_off[loc]  != aoff[loc]  ||
+                    g_vren.batch_attr_type[loc] != atype[loc] ||
+                    g_vren.batch_attr_norm[loc] != anorm[loc]) {
+                    layout_same = false;
+                    break;
+                }
+            }
+        }
+        if (!layout_same ||
+            g_vren.batch_vtx_count + nv > VREN_BATCH_MAX_VERTS ||
+            g_vren.batch_idx_count + nidx > VREN_BATCH_MAX_INDICES) {
+            vrenFlushBatch();
+        }
+    }
+
+    if (g_vren.batch_idx_count == 0u) {
+        g_vren.batch_prog      = pid;
+        g_vren.batch_stride    = stride;
+        g_vren.batch_attr_mask = amask;
+        for (uint32_t loc = 0u; loc < VREN_MAX_ATTRIBS; ++loc) {
+            if (!(amask & (uint16_t)(1u << loc))) continue;
+            g_vren.batch_attr_size[loc] = asize[loc];
+            g_vren.batch_attr_off[loc]  = aoff[loc];
+            g_vren.batch_attr_type[loc] = atype[loc];
+            g_vren.batch_attr_norm[loc] = anorm[loc];
+        }
+    }
+
+    uint32_t base_v = g_vren.batch_vtx_count;
+    memcpy(g_vren.batch_verts + (size_t)base_v * stride,
+           (const uint8_t *)min_ptr + (size_t)first * stride,
+           (size_t)nv * stride);
+
+    uint16_t *o = g_vren.batch_indices + g_vren.batch_idx_count;
+    uint16_t  v = (uint16_t)base_v;
+    if (mode == GL_TRIANGLES) {
+        for (uint32_t i = 0u; i < nv; ++i) o[i] = (uint16_t)(v + i);
+    } else if (mode == GL_TRIANGLE_STRIP) {
+        for (uint32_t i = 0u; i < nv - 2u; ++i, o += 3) {
+            o[0] = (uint16_t)(v + i + (i & 1u));
+            o[1] = (uint16_t)(v + i + 1u - (i & 1u));
+            o[2] = (uint16_t)(v + i + 2u);
+        }
+    } else { /* GL_TRIANGLE_FAN */
+        for (uint32_t i = 0u; i < nv - 2u; ++i, o += 3) {
+            o[0] = v;
+            o[1] = (uint16_t)(v + i + 1u);
+            o[2] = (uint16_t)(v + i + 2u);
+        }
+    }
+
+    g_vren.batch_vtx_count += nv;
+    g_vren.batch_idx_count += nidx;
+    return true;
+}
+
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (mode > GL_TRIANGLE_FAN) {
         g_vren.st.last_error = GL_INVALID_ENUM;
@@ -1543,6 +1769,9 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         return;
     }
     if (count == 0) return;
+
+    if (tryBatchDrawArrays(mode, first, count)) return;
+    vrenBatchFlushIfPending();
 
     if (mode == GL_LINE_STRIP || mode == GL_LINE_LOOP) {
         SceGxmIndexFormat fmt = (uint32_t)count <= 65535u
@@ -1583,6 +1812,7 @@ static void drawElementsImpl(GLenum mode, GLsizei count, GLenum type,
         return;
     }
     if (count == 0) return;
+    vrenBatchFlushIfPending();
 
     SceGxmIndexFormat fmt = (type == GL_UNSIGNED_INT) ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
     uint32_t idx_size = (fmt == SCE_GXM_INDEX_FORMAT_U32) ? 4u : 2u;
@@ -1864,6 +2094,7 @@ static bool clearScissorStencilBit(uint32_t rt_w, uint32_t rt_h) {
 
 void glClear(GLbitfield mask) {
     if (!g_vren.initialized || mask == 0) return;
+    vrenBatchFlushIfPending();
 
     bool want_color   = (mask & GL_COLOR_BUFFER_BIT) != 0;
     bool want_depth   = (mask & GL_DEPTH_BUFFER_BIT) != 0;

@@ -74,6 +74,7 @@ typedef struct VrenConfig {
     /* Shader cache & offscreen scene FBO MSAA */
     bool enable_shader_cache;         /* Persistent disk .gxp shader cache (default true) */
     bool fbo_msaa;                    /* Apply active MSAA mode to 3D scene FBOs (true)   */
+    bool enable_auto_batch;           /* Coalesce consecutive client glDrawArrays (false) */
 } VrenConfig;
 
 /* Pool usage telemetry */
@@ -135,6 +136,11 @@ void vrenDrawElementsBaseVertex(uint32_t mode, int32_t count, uint32_t type,
 
 /* Rebind Stream-0 VBO across all enabled attributes without invalidating patched VP cache */
 void vrenRebindStream0Vbo(uint32_t vbo);
+
+/* Optional automatic coalescing of consecutive client-array glDrawArrays calls
+ * (triangles / strips / fans sharing identical GL state & interleaved layout). */
+void vrenSetAutoBatching(bool enable);
+void vrenFlushBatch(void);
 
 /* Memory inspection */
 uint32_t vrenMemTotal(VrenMemPool pool);
@@ -217,9 +223,11 @@ void vrenMarkLastItemRequiresRestart(void);
 /* Manually display the "Restart Required" modal dialog from any custom option callback */
 void vrenNotifyRestartRequired(const char *option_name);
 
-/* Register an optional per-game callback invoked when the user confirms
- * Reset to Defaults (Triangle) inside the in-game menu. */
+/* Register optional per-game callback(s) invoked when the user confirms
+ * Reset to Defaults (Triangle) inside the in-game menu (up to 8 listeners).
+ * vrenSetResetDefaultsCallback adds/updates a listener (or clears all if fn == NULL). */
 void vrenSetResetDefaultsCallback(VrenItemCallback fn, void *user);
+void vrenAddResetDefaultsCallback(VrenItemCallback fn, void *user);
 
 void vrenClearMenuItems(void);
 

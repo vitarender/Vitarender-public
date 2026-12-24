@@ -419,6 +419,20 @@ typedef struct VrenRuntime {
     void                 *clear_idx_gpu;
     bool                  clear_ready;
 
+    /* Optional client-array small-draw auto-batcher (default disabled) */
+    bool                  batch_enabled;
+    uint32_t              batch_idx_count;
+    uint32_t              batch_vtx_count;
+    uint32_t              batch_stride;
+    GLuint                batch_prog;
+    uint16_t              batch_attr_mask;
+    uint8_t               batch_attr_size[VREN_MAX_ATTRIBS];
+    uint16_t              batch_attr_off[VREN_MAX_ATTRIBS];
+    GLenum                batch_attr_type[VREN_MAX_ATTRIBS];
+    GLboolean             batch_attr_norm[VREN_MAX_ATTRIBS];
+    uint8_t              *batch_verts;
+    uint16_t             *batch_indices;
+
     /* Compiler & disk .gxp shader cache state */
     bool                  shacccg_ready;
     SceUID                shacccg_modid;
@@ -536,6 +550,13 @@ void vrenSplashRun(void);
 void vrenStateReset(uint32_t fb_w, uint32_t fb_h);
 void vrenStateApplyToGxm(void);
 void vrenGxmInvalidateBindings(void);
+void vrenBatchShutdown(void);
 SceGxmBlendInfo vrenStateBuildBlendInfo(void);
+
+static inline void vrenBatchFlushIfPending(void) {
+    if (__builtin_expect(g_vren.batch_idx_count != 0u, 0)) {
+        vrenFlushBatch();
+    }
+}
 
 #endif /* VREN_INTERNAL_H */

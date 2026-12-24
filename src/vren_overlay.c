@@ -87,10 +87,16 @@ static char g_restart_modal_opt[64] = "";
 static char g_restart_modal_val[64] = "";
 
 /* "Reset to Defaults" confirmation modal state (Triangle; starts on No) */
-static bool             g_reset_modal_open    = false;
-static int              g_reset_modal_sel     = 0; /* 0 = No (default), 1 = Yes */
-static VrenItemCallback g_reset_defaults_cb   = NULL;
-static void            *g_reset_defaults_user = NULL;
+#define VREN_MAX_RESET_CALLBACKS 8
+typedef struct VrenResetCbEntry {
+    VrenItemCallback fn;
+    void            *user;
+} VrenResetCbEntry;
+
+static bool             g_reset_modal_open = false;
+static int              g_reset_modal_sel  = 0; /* 0 = No (default), 1 = Yes */
+static VrenResetCbEntry g_reset_cbs[VREN_MAX_RESET_CALLBACKS];
+static int              g_reset_cb_count   = 0;
 
 #ifdef VREN_DEV_TOOLS
 static VrenCustomItem g_dev_items[VREN_MAX_CUSTOM_ITEMS];
@@ -191,7 +197,7 @@ static uint32_t  g_shot_seq_sec   = 0;
 static uint32_t  g_shot_seq_idx   = 0;
 
 static VrenState g_saved_ui_st;
-static bool      g_saved_wire, g_saved_depth_dis, g_saved_opaque, g_saved_null_gpu;
+static bool      g_saved_wire, g_saved_depth_dis, g_saved_opaque, g_saved_null_gpu, g_saved_batch_en;
 static int       g_saved_cull_ov;
 
 #ifdef VREN_DEV_TOOLS
@@ -623,9 +629,27 @@ void vrenNotifyRestartRequired(const char *option_name) {
     openRestartModal(option_name, NULL);
 }
 
+void vrenAddResetDefaultsCallback(VrenItemCallback fn, void *user) {
+    if (!fn) return;
+    for (int i = 0; i < g_reset_cb_count; ++i) {
+        if (g_reset_cbs[i].fn == fn) {
+            g_reset_cbs[i].user = user;
+            return;
+        }
+    }
+    if (g_reset_cb_count < VREN_MAX_RESET_CALLBACKS) {
+        g_reset_cbs[g_reset_cb_count].fn   = fn;
+        g_reset_cbs[g_reset_cb_count].user = user;
+        g_reset_cb_count++;
+    }
+}
+
 void vrenSetResetDefaultsCallback(VrenItemCallback fn, void *user) {
-    g_reset_defaults_cb   = fn;
-    g_reset_defaults_user = user;
+    if (!fn) {
+        g_reset_cb_count = 0;
+        return;
+    }
+    vrenAddResetDefaultsCallback(fn, user);
 }
 
 void vrenClearMenuItems(void) {
@@ -635,8 +659,7 @@ void vrenClearMenuItems(void) {
     g_restart_modal_open  = false;
     g_reset_modal_open    = false;
     g_reset_modal_sel     = 0;
-    g_reset_defaults_cb   = NULL;
-    g_reset_defaults_user = NULL;
+    g_reset_cb_count      = 0;
 #ifdef VREN_DEV_TOOLS
     g_dev_count           = 0;
 #endif
@@ -1350,18 +1373,21 @@ void vrenOverlayShutdown(void) {
 /* --- Public internal 2D batched UI helpers (also used by vren_splash.c!) --- */
 
 void vrenOverlayBeginUi(void) {
+    vrenBatchFlushIfPending();
     g_ui_vcount       = 0;
     g_saved_ui_st     = g_vren.st;
     g_saved_wire      = g_vren.ov.wireframe;
     g_saved_depth_dis = g_vren.ov.depth_disable;
     g_saved_opaque    = g_vren.ov.force_opaque;
     g_saved_null_gpu  = g_vren.ov.null_gpu;
+    g_saved_batch_en  = g_vren.batch_enabled;
     g_saved_cull_ov   = g_vren.ov.cull_override;
 
     g_vren.ov.wireframe           = false;
     g_vren.ov.depth_disable       = false;
     g_vren.ov.force_opaque        = false;
     g_vren.ov.null_gpu            = false;
+    g_vren.batch_enabled          = false;
     g_vren.ov.cull_override       = 0;
     g_vren.st.blend_dirty         = true;
     g_vren.st.attrib_layout_dirty = true;
@@ -1486,6 +1512,7 @@ void vrenOverlayEndUi(void) {
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), &g_ui_verts[0].u);
         glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(UiVert), &g_ui_verts[0].r);
         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)g_ui_vcount);
+        vrenBatchFlushIfPending();
 
         g_vren.ov.dump_active = was_dump;
     }
@@ -1494,6 +1521,7 @@ void vrenOverlayEndUi(void) {
     g_vren.ov.depth_disable       = g_saved_depth_dis;
     g_vren.ov.force_opaque        = g_saved_opaque;
     g_vren.ov.null_gpu            = g_saved_null_gpu;
+    g_vren.batch_enabled          = g_saved_batch_en;
     g_vren.ov.cull_override       = g_saved_cull_ov;
     g_vren.st                     = g_saved_ui_st;
     g_vren.st.dirty_mask          = VREN_DIRTY_ALL;
@@ -2306,8 +2334,10 @@ static void resetAllSettingsToDefaults(void) {
     saveDevConfig();
 #endif
 
-    if (g_reset_defaults_cb) {
-        g_reset_defaults_cb(g_reset_defaults_user);
+    for (int i = 0; i < g_reset_cb_count; ++i) {
+        if (g_reset_cbs[i].fn) {
+            g_reset_cbs[i].fn(g_reset_cbs[i].user);
+        }
     }
     setToast("Settings reset to defaults");
 }

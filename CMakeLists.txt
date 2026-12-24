@@ -25,6 +25,7 @@ add_library(VitaRender STATIC
   src/vren_texture.c
   src/vren_fbo.c
   src/vren_state.c
+  src/vren_ffp.c
   src/vren_overlay.c
   src/vren_jpeg.c
   src/vren_splash.c
