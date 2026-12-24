@@ -86,6 +86,12 @@ static bool g_restart_modal_open    = false;
 static char g_restart_modal_opt[64] = "";
 static char g_restart_modal_val[64] = "";
 
+/* "Reset to Defaults" confirmation modal state (Triangle; starts on No) */
+static bool             g_reset_modal_open    = false;
+static int              g_reset_modal_sel     = 0; /* 0 = No (default), 1 = Yes */
+static VrenItemCallback g_reset_defaults_cb   = NULL;
+static void            *g_reset_defaults_user = NULL;
+
 #ifdef VREN_DEV_TOOLS
 static VrenCustomItem g_dev_items[VREN_MAX_CUSTOM_ITEMS];
 static int            g_dev_count = 0;
@@ -617,13 +623,22 @@ void vrenNotifyRestartRequired(const char *option_name) {
     openRestartModal(option_name, NULL);
 }
 
+void vrenSetResetDefaultsCallback(VrenItemCallback fn, void *user) {
+    g_reset_defaults_cb   = fn;
+    g_reset_defaults_user = user;
+}
+
 void vrenClearMenuItems(void) {
-    g_cheat_count   = 0;
-    g_gopt_count    = 0;
-    g_last_reg_item = NULL;
-    g_restart_modal_open = false;
+    g_cheat_count         = 0;
+    g_gopt_count          = 0;
+    g_last_reg_item       = NULL;
+    g_restart_modal_open  = false;
+    g_reset_modal_open    = false;
+    g_reset_modal_sel     = 0;
+    g_reset_defaults_cb   = NULL;
+    g_reset_defaults_user = NULL;
 #ifdef VREN_DEV_TOOLS
-    g_dev_count     = 0;
+    g_dev_count           = 0;
 #endif
     memset(g_tab_cursor, 0, sizeof(g_tab_cursor));
     memset(g_tab_scroll, 0, sizeof(g_tab_scroll));
@@ -2248,8 +2263,53 @@ static void requestMenuClose(void) {
         return;
     }
     g_restart_modal_open = false;
+    g_reset_modal_open   = false;
     g_vren.ov.menu_open  = false;
     vrenInputSetMenuOpen(false);
+}
+
+static void resetAllSettingsToDefaults(void) {
+    g_vren.ov.hud_mode           = 0;
+    g_vren.ov.hud_corner         = 0;
+    g_vren.ov.hud_show_graph     = true;
+    g_vren.ov.hud_show_cpu       = true;
+    g_vren.ov.hud_show_gpu       = true;
+    g_vren.ov.hud_show_mem       = true;
+    g_vren.ov.touch_shot_enabled = true;
+    g_vren.ov.ui_theme           = VREN_THEME_GAME_DEFAULT;
+    g_vren.ov.vsync_mode         = g_vren.cfg.wait_vblank ? 0 : 1;
+    g_vren.ov.clock_preset       = 0;
+    g_vren.ov.tex_filter         = 0;
+    vrenTextureReapplyAllParams();
+    if (g_vren.ov.msaa_override != 0) {
+        g_vren.ov.msaa_override = 0;
+        g_vren.ov.msaa_pending  = true;
+    }
+    g_vren.ov.splash_enabled     = true;
+    g_vren.ov.splash_sound       = true;
+    if (g_vren.ov.live_log_enabled) {
+        g_vren.ov.live_log_enabled = false;
+        liveLogStop();
+    }
+    savePerGameConfig(false);
+
+#ifdef VREN_DEV_TOOLS
+    g_remember_dev          = false;
+    g_vren.ov.null_gpu      = false;
+    g_vren.ov.wireframe     = false;
+    g_vren.ov.cull_override = 0;
+    g_vren.ov.depth_disable = false;
+    g_vren.ov.force_opaque  = false;
+    g_vren.st.dirty_mask   |= VREN_DIRTY_POLY | VREN_DIRTY_CULL | VREN_DIRTY_DEPTH;
+    g_vren.st.blend_dirty   = true;
+    g_vren.cached_fp        = NULL;
+    saveDevConfig();
+#endif
+
+    if (g_reset_defaults_cb) {
+        g_reset_defaults_cb(g_reset_defaults_user);
+    }
+    setToast("Settings reset to defaults");
 }
 
 static void adjustCustomItem(VrenCustomItem *it, int dir) {
@@ -2758,10 +2818,12 @@ static void pollMenuInput(void) {
     if (combo && !g_combo_prev) {
         if (!g_vren.ov.menu_open) {
             snapshotRestartItems();
+            g_reset_modal_open  = false;
             g_vren.ov.menu_open = true;
             vrenInputSetMenuOpen(true);
-        } else if (g_restart_modal_open) {
+        } else if (g_restart_modal_open || g_reset_modal_open) {
             g_restart_modal_open = false;
+            g_reset_modal_open   = false;
             g_vren.ov.menu_open  = false;
             vrenInputSetMenuOpen(false);
         } else {
@@ -2787,8 +2849,30 @@ static void pollMenuInput(void) {
         return;
     }
 
+    /* Handle "Reset to Defaults" confirmation modal (starts on No; move to Yes) */
+    if (g_reset_modal_open) {
+        if (pressed & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) {
+            g_reset_modal_sel ^= 1;
+        } else if (pressed & SCE_CTRL_CIRCLE) {
+            g_reset_modal_open = false;
+        } else if (pressed & SCE_CTRL_CROSS) {
+            bool do_reset = (g_reset_modal_sel == 1);
+            g_reset_modal_open = false;
+            if (do_reset) {
+                resetAllSettingsToDefaults();
+            }
+        }
+        return;
+    }
+
     if (pressed & SCE_CTRL_CIRCLE) {
         requestMenuClose();
+        return;
+    }
+
+    if (pressed & SCE_CTRL_TRIANGLE) {
+        g_reset_modal_sel  = 0; /* Always default to No */
+        g_reset_modal_open = true;
         return;
     }
 
@@ -2895,6 +2979,79 @@ static void drawRestartModal(float tr, float tg, float tb) {
         hx = drawSeg(hx, hy, hsc, 0.62f, 0.69f, 0.79f, " / ");
         hx = drawSeg(hx, hy, hsc, 1.00f, 0.44f, 0.48f, VREN_CH_CIRCLE);
         (void)drawSeg(hx, hy, hsc, 0.62f, 0.69f, 0.79f, " OK");
+    }
+}
+
+static void drawResetModal(float tr, float tg, float tb) {
+    const float fb_w = (float)g_vren.fb_width;
+    const float fb_h = (float)g_vren.fb_height;
+    const float bw   = 476.0f;
+    const float bh   = 186.0f;
+    const float bx   = (fb_w - bw) * 0.5f;
+    const float by   = (fb_h - bh) * 0.5f;
+
+    /* Dim scrim over underlying menu */
+    vrenOverlayDrawRect(0.0f, 0.0f, fb_w, fb_h, 0.0f, 0.0f, 0.0f, 0.58f);
+
+    /* Studio modal card */
+    vrenOverlayDrawRect(bx - 1.0f, by - 1.0f, bw + 2.0f, bh + 2.0f, tr, tg, tb, 0.42f);
+    vrenOverlayDrawRect(bx, by, bw, bh, 0.035f, 0.045f, 0.080f, 0.98f);
+    vrenOverlayDrawRect(bx, by, bw, 3.0f, tr, tg, tb, 1.0f);
+
+    /* Title */
+    const char *title = "Reset to Defaults";
+    float tw = vrenOverlayMeasureText(1.06f, title);
+    vrenOverlayDrawText(bx + (bw - tw) * 0.5f, by + 16.0f, 1.06f,
+                        0.28f + tr * 0.72f, 0.28f + tg * 0.72f, 0.28f + tb * 0.72f, 1.0f, title);
+    vrenOverlayDrawRect(bx + 22.0f, by + 42.0f, bw - 44.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.14f);
+
+    /* Body lines */
+    const char *line1 = "Are you sure you want to reset all settings";
+    const char *line2 = "to their default values?";
+    float w1 = vrenOverlayMeasureText(0.92f, line1);
+    float w2 = vrenOverlayMeasureText(0.92f, line2);
+    vrenOverlayDrawText(bx + (bw - w1) * 0.5f, by + 56.0f, 0.92f, 0.95f, 0.97f, 1.00f, 1.0f, line1);
+    vrenOverlayDrawText(bx + (bw - w2) * 0.5f, by + 79.0f, 0.92f, 0.76f, 0.82f, 0.90f, 1.0f, line2);
+
+    /* Side-by-side No (default) and Yes buttons */
+    const float btn_w = 148.0f;
+    const float btn_h = 34.0f;
+    const float gap   = 24.0f;
+    const float row_x = bx + (bw - (btn_w * 2.0f + gap)) * 0.5f;
+    const float btn_y = by + 114.0f;
+    static const char *k_btns[2] = { "No", "Yes" };
+
+    for (int i = 0; i < 2; ++i) {
+        float x   = row_x + (float)i * (btn_w + gap);
+        bool  sel = (g_reset_modal_sel == i);
+        if (sel) {
+            vrenOverlayDrawRect(x, btn_y, btn_w, btn_h,
+                                0.06f + tr * 0.28f, 0.07f + tg * 0.28f, 0.11f + tb * 0.28f, 0.98f);
+            vrenOverlayDrawRect(x, btn_y + btn_h - 2.5f, btn_w, 2.5f, tr, tg, tb, 1.0f);
+        } else {
+            vrenOverlayDrawRect(x, btn_y, btn_w, btn_h, 0.07f, 0.09f, 0.14f, 0.78f);
+            vrenOverlayDrawRect(x, btn_y + btn_h - 1.0f, btn_w, 1.0f, 1.0f, 1.0f, 1.0f, 0.12f);
+        }
+        float lw = vrenOverlayMeasureText(0.94f, k_btns[i]);
+        vrenOverlayDrawText(x + (btn_w - lw) * 0.5f, btn_y + 7.0f, 0.94f,
+                            sel ? 1.0f : 0.68f, sel ? 1.0f : 0.74f, sel ? 1.0f : 0.84f, 1.0f, k_btns[i]);
+    }
+
+    /* Centered PlayStation button hints */
+    {
+        const float hsc = 0.84f;
+        const float hy  = by + bh - 25.0f;
+        float tot = vrenOverlayMeasureText(hsc,
+            VREN_CH_DPAD_LR " Select    "
+            VREN_CH_CROSS " Confirm    "
+            VREN_CH_CIRCLE " Cancel");
+        float hx  = bx + (bw - tot) * 0.5f;
+        hx = drawSeg(hx, hy, hsc, 0.86f, 0.90f, 0.96f, VREN_CH_DPAD_LR);
+        hx = drawSeg(hx, hy, hsc, 0.62f, 0.69f, 0.79f, " Select    ");
+        hx = drawSeg(hx, hy, hsc, 0.42f, 0.74f, 1.00f, VREN_CH_CROSS);
+        hx = drawSeg(hx, hy, hsc, 0.62f, 0.69f, 0.79f, " Confirm    ");
+        hx = drawSeg(hx, hy, hsc, 1.00f, 0.44f, 0.48f, VREN_CH_CIRCLE);
+        (void)drawSeg(hx, hy, hsc, 0.62f, 0.69f, 0.79f, " Cancel");
     }
 }
 
@@ -3041,22 +3198,25 @@ static void drawInGameMenu(void) {
     /* Footer PlayStation button hints inside card */
     vrenOverlayDrawRect(mx + 16.0f, my + mh - 36.0f, mw - 32.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.14f);
     {
-        const float hsc = 0.86f;
+        const float hsc = 0.84f;
         const float hy  = my + mh - 28.0f;
         float tot = vrenOverlayMeasureText(hsc,
-            VREN_CH_L VREN_CH_R " Tab    "
-            VREN_CH_DPAD " Navigate    "
-            VREN_CH_CROSS "/" VREN_CH_DPAD_LR " Change    "
+            VREN_CH_L VREN_CH_R " Tab   "
+            VREN_CH_DPAD " Nav   "
+            VREN_CH_CROSS "/" VREN_CH_DPAD_LR " Change   "
+            VREN_CH_TRIANGLE " Defaults   "
             VREN_CH_CIRCLE " / " VREN_CH_L "+" VREN_CH_R "+SELECT Close");
         float hx = mx + (mw - tot) * 0.5f;
         hx = drawSeg(hx, hy, hsc, 0.86f, 0.90f, 0.96f, VREN_CH_L VREN_CH_R);
-        hx = drawSeg(hx, hy, hsc, 0.62f, 0.70f, 0.80f, " Tab    ");
+        hx = drawSeg(hx, hy, hsc, 0.62f, 0.70f, 0.80f, " Tab   ");
         hx = drawSeg(hx, hy, hsc, 0.86f, 0.90f, 0.96f, VREN_CH_DPAD);
-        hx = drawSeg(hx, hy, hsc, 0.62f, 0.70f, 0.80f, " Navigate    ");
+        hx = drawSeg(hx, hy, hsc, 0.62f, 0.70f, 0.80f, " Nav   ");
         hx = drawSeg(hx, hy, hsc, 0.42f, 0.74f, 1.00f, VREN_CH_CROSS);
         hx = drawSeg(hx, hy, hsc, 0.62f, 0.70f, 0.80f, "/");
         hx = drawSeg(hx, hy, hsc, 0.86f, 0.90f, 0.96f, VREN_CH_DPAD_LR);
-        hx = drawSeg(hx, hy, hsc, 0.62f, 0.70f, 0.80f, " Change    ");
+        hx = drawSeg(hx, hy, hsc, 0.62f, 0.70f, 0.80f, " Change   ");
+        hx = drawSeg(hx, hy, hsc, 0.34f, 0.90f, 0.62f, VREN_CH_TRIANGLE);
+        hx = drawSeg(hx, hy, hsc, 0.62f, 0.70f, 0.80f, " Defaults   ");
         hx = drawSeg(hx, hy, hsc, 1.00f, 0.44f, 0.48f, VREN_CH_CIRCLE);
         hx = drawSeg(hx, hy, hsc, 0.62f, 0.70f, 0.80f, " / ");
         hx = drawSeg(hx, hy, hsc, 0.86f, 0.90f, 0.96f, VREN_CH_L);
@@ -3088,6 +3248,8 @@ static void drawInGameMenu(void) {
 
     if (g_restart_modal_open) {
         drawRestartModal(tr, tg, tb);
+    } else if (g_reset_modal_open) {
+        drawResetModal(tr, tg, tb);
     }
 }
 

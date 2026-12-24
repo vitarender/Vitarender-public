@@ -217,6 +217,10 @@ void vrenMarkLastItemRequiresRestart(void);
 /* Manually display the "Restart Required" modal dialog from any custom option callback */
 void vrenNotifyRestartRequired(const char *option_name);
 
+/* Register an optional per-game callback invoked when the user confirms
+ * Reset to Defaults (Triangle) inside the in-game menu. */
+void vrenSetResetDefaultsCallback(VrenItemCallback fn, void *user);
+
 void vrenClearMenuItems(void);
 
 /* Safe numeric support event log (exported via Tools -> Save Logs.txt) */
