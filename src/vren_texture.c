@@ -268,17 +268,23 @@ void vrenTextureReapplyAllParams(void) {
 bool vrenTexturePrepareForFbo(VrenTextureObj *t, uint32_t *out_stride_px) {
     if (!t || !t->used || t->width == 0 || t->height == 0) return false;
 
-    uint32_t fbo_stride = VREN_ALIGN_UP(t->width, 64u);
-    uint32_t needed_bytes = fbo_stride * t->height * 4u;
+    bool want_tiled = g_vren.cfg.fbo_tiled;
+    uint32_t fbo_stride = want_tiled ? VREN_ALIGN_UP(t->width, SCE_GXM_TILE_SIZEX)
+                                     : VREN_ALIGN_UP(t->width, 64u);
+    uint32_t alloc_h    = want_tiled ? VREN_ALIGN_UP(t->height, SCE_GXM_TILE_SIZEY)
+                                     : t->height;
+    uint32_t needed_bytes = fbo_stride * alloc_h * 4u;
 
-    /* Already prepared as an FBO target with matching stride & data: preserve contents */
-    if (t->is_fbo_target && !t->is_swizzled && t->stride_px == fbo_stride && t->bpp == 4u && t->data) {
+    /* Already prepared as an FBO target with matching layout, stride & data: preserve contents */
+    if (t->is_fbo_target && !t->is_swizzled && t->is_tiled_fbo == want_tiled &&
+        t->stride_px == fbo_stride && t->alloc_bytes >= needed_bytes && t->bpp == 4u && t->data) {
         if (out_stride_px) *out_stride_px = fbo_stride;
         return true;
     }
 
-    /* Reallocate in CDRAM with 64-pixel stride if needed */
-    if (!t->is_fbo_target || t->stride_px != fbo_stride || t->bpp != 4u || !t->data) {
+    /* Reallocate in CDRAM with required FBO alignment */
+    if (!t->is_fbo_target || t->is_tiled_fbo != want_tiled ||
+        t->stride_px != fbo_stride || t->alloc_bytes < needed_bytes || t->bpp != 4u || !t->data) {
         if (t->data) {
             vrenDeferredFree(t->data);
             t->data = NULL;
@@ -299,15 +305,40 @@ bool vrenTexturePrepareForFbo(VrenTextureObj *t, uint32_t *out_stride_px) {
         t->gxm_fmt     = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
     }
 
-    int r;
-    if (fbo_stride == VREN_ALIGN_UP(t->width, 8u)) {
-        r = sceGxmTextureInitLinear(&t->gxm_tex, t->data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
-                                    t->width, t->height, 0);
-        t->is_linear_strided = false;
-    } else {
-        r = sceGxmTextureInitLinearStrided(&t->gxm_tex, t->data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
-                                           t->width, t->height, fbo_stride * 4u);
-        t->is_linear_strided = true;
+    int r = -1;
+    bool using_tiled = false;
+    if (want_tiled) {
+        r = sceGxmTextureInitTiled(&t->gxm_tex, t->data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+                                   t->width, t->height, 0);
+        if (r >= 0) {
+            using_tiled          = true;
+            t->is_linear_strided = false;
+        }
+    }
+    if (!using_tiled) {
+        /* Fallback to linear FBO if tiled init fails or fbo_tiled is disabled */
+        uint32_t lin_stride = VREN_ALIGN_UP(t->width, 64u);
+        uint32_t lin_bytes  = lin_stride * t->height * 4u;
+        if (t->stride_px != lin_stride || t->alloc_bytes < lin_bytes) {
+            void *mem = vrenAllocAligned(lin_bytes, 256u, VREN_MEM_VRAM);
+            if (!mem) mem = vrenAllocAligned(lin_bytes, 256u, VREN_MEM_RAM);
+            if (!mem) return false;
+            memset(mem, 0, lin_bytes);
+            if (t->data) vrenDeferredFree(t->data);
+            t->data        = mem;
+            t->alloc_bytes = lin_bytes;
+            t->stride_px   = lin_stride;
+        }
+        fbo_stride = lin_stride;
+        if (fbo_stride == VREN_ALIGN_UP(t->width, 8u)) {
+            r = sceGxmTextureInitLinear(&t->gxm_tex, t->data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+                                        t->width, t->height, 0);
+            t->is_linear_strided = false;
+        } else {
+            r = sceGxmTextureInitLinearStrided(&t->gxm_tex, t->data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+                                               t->width, t->height, fbo_stride * 4u);
+            t->is_linear_strided = true;
+        }
     }
     if (r < 0) {
         vrenLog("tex: FBO texture init failed (%ux%u stride=%u): 0x%08X", t->width, t->height, fbo_stride, r);
@@ -315,6 +346,7 @@ bool vrenTexturePrepareForFbo(VrenTextureObj *t, uint32_t *out_stride_px) {
     }
 
     t->is_fbo_target = true;
+    t->is_tiled_fbo  = using_tiled;
     t->is_swizzled   = false;
     t->valid         = true;
     vrenTextureApplyParams(t);
@@ -766,6 +798,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
                 t->mip_count         = 1u;
                 t->gxm_fmt           = gxm_fmt;
                 t->is_fbo_target     = false;
+                t->is_tiled_fbo      = false;
                 t->is_linear_strided = false;
                 t->is_swizzled       = true;
                 t->is_cube           = true;
@@ -943,6 +976,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     t->mip_count         = 1u;
     t->gxm_fmt           = gxm_fmt;
     t->is_fbo_target     = false;
+    t->is_tiled_fbo      = false;
     t->is_linear_strided = false;
     t->is_swizzled       = use_swizzle;
     t->is_cube           = false;
@@ -1017,6 +1051,32 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                                (uint32_t)xoffset, (uint32_t)yoffset,
                                (const uint8_t *)pixels, (uint32_t)width, (uint32_t)height,
                                bpp, rgb24, align);
+        }
+    } else if (t->is_tiled_fbo && t->bpp == 4u) {
+        uint32_t align     = (uint32_t)g_vren.st.unpack_align;
+        uint32_t src_bpp   = rgb24 ? 3u : 4u;
+        uint32_t src_row   = (uint32_t)width * src_bpp;
+        uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
+        uint32_t tiles_x   = t->stride_px >> 5;
+        uint32_t *dst32    = (uint32_t *)t->data;
+        const uint8_t *s8  = (const uint8_t *)pixels;
+        for (uint32_t row = 0u; row < (uint32_t)height; ++row) {
+            uint32_t dy = (uint32_t)yoffset + row;
+            uint32_t ty_base = (dy >> 5) * tiles_x;
+            uint32_t ly = (dy & 31u) << 5;
+            const uint8_t *srow = s8 + (size_t)row * src_pitch;
+            for (uint32_t col = 0u; col < (uint32_t)width; ++col) {
+                uint32_t dx = (uint32_t)xoffset + col;
+                uint32_t idx = ((ty_base + (dx >> 5)) << 10) | ly | (dx & 31u);
+                if (rgb24) {
+                    const uint8_t *p = srow + col * 3u;
+                    dst32[idx] = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | 0xFF000000u;
+                } else {
+                    uint32_t px;
+                    memcpy(&px, srow + col * 4u, 4u);
+                    dst32[idx] = px;
+                }
+            }
         }
     } else {
         uint32_t dst_stride = t->stride_px * t->bpp;
@@ -1296,6 +1356,7 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
             t->mip_count         = 1u;
             t->gxm_fmt           = pvrt_fmt;
             t->is_fbo_target     = false;
+            t->is_tiled_fbo      = false;
             t->is_linear_strided = false;
             t->is_swizzled       = true;
             t->is_cube           = false;
@@ -1420,6 +1481,7 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
                 t->mip_count         = 1u;
                 t->gxm_fmt           = gxm_fmt;
                 t->is_fbo_target     = false;
+                t->is_tiled_fbo      = false;
                 t->is_linear_strided = false;
                 t->is_swizzled       = true;
                 t->is_cube           = true;
@@ -1569,6 +1631,7 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
     t->mip_count         = 1u;
     t->gxm_fmt           = gxm_fmt;
     t->is_fbo_target     = false;
+    t->is_tiled_fbo      = false;
     t->is_linear_strided = false;
     t->is_swizzled       = pot; /* Only POT swizzled textures support REPEAT/MIRROR on SGX543 */
     t->is_cube           = false;

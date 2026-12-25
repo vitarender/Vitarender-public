@@ -53,6 +53,7 @@ typedef struct VrenTextureObj {
     bool                 used;
     bool                 valid;
     bool                 is_fbo_target;
+    bool                 is_tiled_fbo;
     bool                 is_linear_strided;
     bool                 is_swizzled;
     bool                 is_cube;
@@ -357,6 +358,8 @@ typedef struct VrenRuntime {
     GLuint                 cur_v_ubuf_prog;
     GLuint                 cur_f_ubuf_prog;
     const SceGxmTexture   *cur_frag_tex[VREN_MAX_TEX_UNITS];
+    const SceGxmTexture   *cur_vtx_tex[VREN_MAX_TEX_UNITS];
+    const void            *cur_stream_ptr[SCE_GXM_MAX_VERTEX_STREAMS];
     uint32_t               cur_poly_mode;
     uint32_t               cur_point_line_w;
 
@@ -430,6 +433,11 @@ typedef struct VrenRuntime {
     uint16_t              batch_attr_off[VREN_MAX_ATTRIBS];
     GLenum                batch_attr_type[VREN_MAX_ATTRIBS];
     GLboolean             batch_attr_norm[VREN_MAX_ATTRIBS];
+    SceGxmVertexProgram  *batch_vp;
+    GLuint                batch_vp_prog;
+    uint32_t              batch_vp_stride;
+    uint16_t              batch_vp_mask;
+    uint64_t              batch_vp_hash;
     uint8_t              *batch_verts;
     uint16_t             *batch_indices;
 

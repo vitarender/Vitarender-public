@@ -400,6 +400,7 @@ static void releaseProgramVariants(VrenProgramObj *p, bool defer) {
             SceGxmVertexProgram *vp = p->vp_cache[i].program;
             if (g_vren.cur_vp == vp)    g_vren.cur_vp = NULL;
             if (g_vren.cached_vp == vp) { g_vren.cached_vp = NULL; g_vren.cached_vp_valid = false; }
+            if (g_vren.batch_vp == vp)  { g_vren.batch_vp  = NULL; }
             if (defer) vrenDeferredReleaseVP(vp);
             else       sceGxmShaderPatcherReleaseVertexProgram(g_vren.patcher, vp);
         }

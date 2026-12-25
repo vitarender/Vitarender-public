@@ -1630,6 +1630,15 @@ static void updateTelemetry(void) {
         g_stat_frames = 0;
         g_stat_ts_us  = now;
 
+        bool need_sys = (g_vren.ov.hud_mode != 0) || g_vren.ov.menu_open || g_vren.ov.live_log_enabled;
+#ifdef VREN_DEV_TOOLS
+        if (g_perf_rec_on) need_sys = true;
+#endif
+        if (!need_sys) {
+            g_has_sysinfo = false;
+            return;
+        }
+
         SceKernelSystemInfo si;
         memset(&si, 0, sizeof(si));
         si.size = sizeof(si);

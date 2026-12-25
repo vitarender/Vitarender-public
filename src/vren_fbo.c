@@ -193,9 +193,12 @@ bool vrenFboEnsureReady(VrenFramebufferObj *f) {
     SceGxmColorSurfaceScaleMode scale_mode = (want_msaa != SCE_GXM_MULTISAMPLE_NONE)
                                              ? SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE
                                              : SCE_GXM_COLOR_SURFACE_SCALE_NONE;
+    SceGxmColorSurfaceType surf_type = tex->is_tiled_fbo
+                                       ? SCE_GXM_COLOR_SURFACE_TILED
+                                       : SCE_GXM_COLOR_SURFACE_LINEAR;
     int r = sceGxmColorSurfaceInit(&f->color_surface,
                                    SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR,
-                                   SCE_GXM_COLOR_SURFACE_LINEAR,
+                                   surf_type,
                                    scale_mode,
                                    SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
                                    tex->width, tex->height, stride_px,
@@ -410,6 +413,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
     const uint8_t *src_base = NULL;
     uint32_t fb_w = 0, fb_h = 0, stride_px = 0;
     bool flip_y = false;
+    bool is_tiled = false;
 
     GLuint fid = g_vren.st.bound_fbo;
     if (fid != 0) {
@@ -424,6 +428,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
         fb_h      = t->height;
         stride_px = t->stride_px;
         flip_y    = false; /* FBO row 0 is already GL bottom row (NDC -1) */
+        is_tiled  = t->is_tiled_fbo;
     } else {
         src_base  = (const uint8_t *)g_vren.fb_data[g_vren.back_buf];
         fb_w      = g_vren.fb_width;
@@ -438,15 +443,36 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
     size_t alignment = (size_t)g_vren.st.pack_align;
     size_t row_bytes = (size_t)width * 4u;
     size_t row_stride = (row_bytes + alignment - 1u) & ~(alignment - 1u);
-    for (GLsizei row = 0; row < height; ++row) {
-        int sy = y + row;
-        if (sy < 0 || sy >= (int)fb_h) continue;
-        int mem_y = flip_y ? ((int)fb_h - 1 - sy) : sy;
-        int sx0 = (x < 0) ? 0 : x;
-        int sx1 = ((x + width) > (int)fb_w) ? (int)fb_w : (x + width);
-        if (sx1 <= sx0) continue;
-        memcpy(dst + (size_t)row * row_stride + (size_t)(sx0 - x) * 4u,
-               src_base + ((size_t)mem_y * (size_t)stride_px + (size_t)sx0) * 4u,
-               (size_t)(sx1 - sx0) * 4u);
+    if (is_tiled) {
+        const uint32_t *src32 = (const uint32_t *)src_base;
+        uint32_t tiles_x = stride_px >> 5;
+        for (GLsizei row = 0; row < height; ++row) {
+            int sy = y + row;
+            if (sy < 0 || sy >= (int)fb_h) continue;
+            uint32_t mem_y = (uint32_t)(flip_y ? ((int)fb_h - 1 - sy) : sy);
+            uint32_t ty = mem_y >> 5;
+            uint32_t ly = (mem_y & 31u) << 5;
+            int sx0 = (x < 0) ? 0 : x;
+            int sx1 = ((x + width) > (int)fb_w) ? (int)fb_w : (x + width);
+            if (sx1 <= sx0) continue;
+            uint32_t *dst32 = (uint32_t *)(dst + (size_t)row * row_stride + (size_t)(sx0 - x) * 4u);
+            for (int sx = sx0; sx < sx1; ++sx) {
+                uint32_t tx = (uint32_t)sx >> 5;
+                uint32_t idx = ((ty * tiles_x + tx) << 10) | ly | ((uint32_t)sx & 31u);
+                dst32[sx - sx0] = src32[idx];
+            }
+        }
+    } else {
+        for (GLsizei row = 0; row < height; ++row) {
+            int sy = y + row;
+            if (sy < 0 || sy >= (int)fb_h) continue;
+            int mem_y = flip_y ? ((int)fb_h - 1 - sy) : sy;
+            int sx0 = (x < 0) ? 0 : x;
+            int sx1 = ((x + width) > (int)fb_w) ? (int)fb_w : (x + width);
+            if (sx1 <= sx0) continue;
+            memcpy(dst + (size_t)row * row_stride + (size_t)(sx0 - x) * 4u,
+                   src_base + ((size_t)mem_y * (size_t)stride_px + (size_t)sx0) * 4u,
+                   (size_t)(sx1 - sx0) * 4u);
+        }
     }
 }

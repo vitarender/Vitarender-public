@@ -94,6 +94,7 @@ void vrenDefaultConfig(VrenConfig *cfg) {
     cfg->enable_shader_cache    = true;
     cfg->fbo_msaa               = true;
     cfg->enable_auto_batch      = false;
+    cfg->fbo_tiled              = true;
 }
 
 bool vrenGxmInit(const VrenConfig *cfg) {

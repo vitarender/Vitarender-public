@@ -75,6 +75,7 @@ typedef struct VrenConfig {
     bool enable_shader_cache;         /* Persistent disk .gxp shader cache (default true) */
     bool fbo_msaa;                    /* Apply active MSAA mode to 3D scene FBOs (true)   */
     bool enable_auto_batch;           /* Coalesce consecutive client glDrawArrays (false) */
+    bool fbo_tiled;                   /* Use TILED layout for FBO color targets (true)    */
 } VrenConfig;
 
 /* Pool usage telemetry */

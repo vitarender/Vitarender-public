@@ -171,7 +171,31 @@ void vrenGxmInvalidateBindings(void) {
     g_vren.cur_f_ubuf_prog  = 0;
     g_vren.cur_poly_mode    = 0xFFFFFFFFu;
     g_vren.cur_point_line_w = 0u;
-    memset(g_vren.cur_frag_tex, 0, sizeof(g_vren.cur_frag_tex));
+    memset(g_vren.cur_frag_tex,   0, sizeof(g_vren.cur_frag_tex));
+    memset(g_vren.cur_vtx_tex,    0, sizeof(g_vren.cur_vtx_tex));
+    memset(g_vren.cur_stream_ptr, 0, sizeof(g_vren.cur_stream_ptr));
+}
+
+/* Fast NEON-accelerated copy from cached CPU memory into uncached GPU-mapped RAM */
+static inline void fastCopyUbuf(void *dst_p, const void *src_p, uint32_t bytes) {
+    uint8_t       *dst = (uint8_t *)dst_p;
+    const uint8_t *src = (const uint8_t *)src_p;
+    while (bytes >= 64u) {
+        uint32x4_t q0 = vld1q_u32((const uint32_t *)(src +  0));
+        uint32x4_t q1 = vld1q_u32((const uint32_t *)(src + 16));
+        uint32x4_t q2 = vld1q_u32((const uint32_t *)(src + 32));
+        uint32x4_t q3 = vld1q_u32((const uint32_t *)(src + 48));
+        vst1q_u32((uint32_t *)(dst +  0), q0);
+        vst1q_u32((uint32_t *)(dst + 16), q1);
+        vst1q_u32((uint32_t *)(dst + 32), q2);
+        vst1q_u32((uint32_t *)(dst + 48), q3);
+        src += 64; dst += 64; bytes -= 64u;
+    }
+    while (bytes >= 16u) {
+        vst1q_u32((uint32_t *)dst, vld1q_u32((const uint32_t *)src));
+        src += 16; dst += 16; bytes -= 16u;
+    }
+    if (bytes > 0) memcpy(dst, src, bytes);
 }
 
 SceGxmBlendInfo vrenStateBuildBlendInfo(void) {
@@ -797,7 +821,7 @@ void glBufferData(GLenum target, GLsizeiptr size, const GLvoid *data, GLenum usa
         return;
     }
     if (data) {
-        memcpy(gpu_mem, data, (size_t)size);
+        fastCopyUbuf(gpu_mem, data, (uint32_t)size);
     }
     b->data = gpu_mem;
     b->size = (uint32_t)size;
@@ -820,7 +844,7 @@ void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvo
     VrenBufferObj *b = getBoundBuffer(target);
     if (!b || !b->data || !data || offset < 0 || size <= 0) return;
     if ((uint32_t)(offset + size) > b->size) return;
-    memcpy((uint8_t *)b->data + offset, data, (size_t)size);
+    fastCopyUbuf((uint8_t *)b->data + offset, data, (uint32_t)size);
 }
 
 /* --- Uniforms (written directly into per-program CPU shadow uniform buffers) --- */
@@ -1037,7 +1061,9 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
         a->stride == stride && a->pointer == pointer && a->vbo_id == vbo) {
         return;
     }
-    if (a->size != size || a->type != type || a->normalized != normalized || a->stride != stride) {
+    bool format_changed = (a->size != size || a->type != type ||
+                           a->normalized != normalized || a->stride != stride);
+    if (format_changed) {
         a->size       = size;
         a->type       = type;
         a->normalized = normalized;
@@ -1045,11 +1071,28 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
         a->eff_stride = (stride > 0) ? (uint32_t)stride : ((uint32_t)size * glTypeSize(type));
         a->gxm_fmt    = (uint8_t)mapAttribFormat(type, normalized);
     }
+    bool ptr_same = (a->pointer == pointer);
     a->pointer = pointer;
     a->vbo_id  = vbo;
     if (a->enabled) {
         if (vbo == 0) g_vren.st.client_attr_mask |= (uint16_t)(1u << index);
         else          g_vren.st.client_attr_mask &= (uint16_t)~(1u << index);
+    }
+    /* Fast path: swapping only the stream-0 VBO handle with identical layout keeps cached VP */
+    if (!format_changed && ptr_same && vbo != 0 &&
+        g_vren.cached_vp_valid && g_vren.cached_stream_count == 1u &&
+        g_vren.st.client_attr_mask == 0u) {
+        bool all_same_vbo = true;
+        for (int i = 0; i < VREN_MAX_ATTRIBS; ++i) {
+            if (g_vren.st.attribs[i].enabled && g_vren.st.attribs[i].vbo_id != vbo) {
+                all_same_vbo = false;
+                break;
+            }
+        }
+        if (all_same_vbo) {
+            g_vren.cached_stream_vbo[0] = vbo;
+            return;
+        }
     }
     g_vren.st.attrib_layout_dirty = true;
 }
@@ -1135,6 +1178,7 @@ static SceGxmVertexProgram *resolvePatchedVP(VrenProgramObj *prog,
         SceGxmVertexProgram *old_vp = prog->vp_cache[slot].program;
         if (g_vren.cur_vp == old_vp)    g_vren.cur_vp = NULL;
         if (g_vren.cached_vp == old_vp) { g_vren.cached_vp = NULL; g_vren.cached_vp_valid = false; }
+        if (g_vren.batch_vp == old_vp)  { g_vren.batch_vp  = NULL; }
         vrenDeferredReleaseVP(old_vp);
     }
     prog->vp_cache[slot].valid       = true;
@@ -1213,28 +1257,6 @@ static SceGxmFragmentProgram *resolvePatchedFP(VrenProgramObj *prog, const SceGx
     return fp;
 }
 
-/* Fast NEON-accelerated copy from cached CPU shadow UBO into uncached GXM ring buffer */
-static inline void fastCopyUbuf(void *dst_p, const void *src_p, uint32_t bytes) {
-    uint8_t       *dst = (uint8_t *)dst_p;
-    const uint8_t *src = (const uint8_t *)src_p;
-    while (bytes >= 64u) {
-        uint32x4_t q0 = vld1q_u32((const uint32_t *)(src +  0));
-        uint32x4_t q1 = vld1q_u32((const uint32_t *)(src + 16));
-        uint32x4_t q2 = vld1q_u32((const uint32_t *)(src + 32));
-        uint32x4_t q3 = vld1q_u32((const uint32_t *)(src + 48));
-        vst1q_u32((uint32_t *)(dst +  0), q0);
-        vst1q_u32((uint32_t *)(dst + 16), q1);
-        vst1q_u32((uint32_t *)(dst + 32), q2);
-        vst1q_u32((uint32_t *)(dst + 48), q3);
-        src += 64; dst += 64; bytes -= 64u;
-    }
-    while (bytes >= 16u) {
-        vst1q_u32((uint32_t *)dst, vld1q_u32((const uint32_t *)src));
-        src += 16; dst += 16; bytes -= 16u;
-    }
-    if (bytes > 0) memcpy(dst, src, bytes);
-}
-
 static inline void bindProgramUniformsAndSamplers(GLuint pid, VrenProgramObj *prog,
                                                   bool vp_changed, bool fp_changed)
 {
@@ -1271,7 +1293,14 @@ static inline void bindProgramUniformsAndSamplers(GLuint pid, VrenProgramObj *pr
             gxm_tex = &g_vren.textures[tid].gxm_tex;
         }
         if (u->is_vertex) {
-            sceGxmSetVertexTexture(ctx, u->res_index, gxm_tex);
+            if (u->res_index < VREN_MAX_TEX_UNITS) {
+                if (g_vren.cur_vtx_tex[u->res_index] != gxm_tex) {
+                    sceGxmSetVertexTexture(ctx, u->res_index, gxm_tex);
+                    g_vren.cur_vtx_tex[u->res_index] = gxm_tex;
+                }
+            } else {
+                sceGxmSetVertexTexture(ctx, u->res_index, gxm_tex);
+            }
         } else if (u->res_index < VREN_MAX_TEX_UNITS) {
             if (g_vren.cur_frag_tex[u->res_index] != gxm_tex) {
                 sceGxmSetFragmentTexture(ctx, u->res_index, gxm_tex);
@@ -1462,7 +1491,10 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
     bindProgramUniformsAndSamplers(pid, prog, vp_changed, fp_changed);
 
     for (uint32_t s = 0; s < stream_count; ++s) {
-        sceGxmSetVertexStream(ctx, s, stream_ptrs[s]);
+        if (g_vren.cur_stream_ptr[s] != stream_ptrs[s]) {
+            sceGxmSetVertexStream(ctx, s, stream_ptrs[s]);
+            g_vren.cur_stream_ptr[s] = stream_ptrs[s];
+        }
     }
 
     if (mode == GL_LINES) {
@@ -1519,7 +1551,7 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
         g_vren.frame_prog_switches++;
     }
     uint32_t tris = 0;
-    if (mode == GL_TRIANGLES)                          tris = idx_count / 3u;
+    if (mode == GL_TRIANGLES)                          tris = (uint32_t)(((uint64_t)idx_count * 0xAAAAAAABULL) >> 33);
     else if (mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) tris = (idx_count >= 3u) ? (idx_count - 2u) : 0u;
     g_vren.frame_tris += tris;
     if (g_vren.ov.dump_active) {
@@ -1582,6 +1614,8 @@ void vrenSetAutoBatching(bool enable) {
 void vrenBatchShutdown(void) {
     g_vren.batch_idx_count = 0u;
     g_vren.batch_vtx_count = 0u;
+    g_vren.batch_vp        = NULL;
+    g_vren.batch_vp_prog   = 0u;
     free(g_vren.batch_verts);
     free(g_vren.batch_indices);
     g_vren.batch_verts   = NULL;
@@ -1601,42 +1635,142 @@ void vrenFlushBatch(void) {
     g_vren.batch_vtx_count = 0u;
 
     if (!g_vren.batch_verts || !g_vren.batch_indices || bprog == 0 || nvtx == 0u) return;
+    if (bprog >= VREN_MAX_PROGRAMS || !g_vren.programs[bprog].linked) return;
+    if (g_vren.st.cull_enabled && g_vren.st.cull_mode == GL_FRONT_AND_BACK &&
+        (g_vren.in_splash || g_vren.ov.cull_override != 1)) return;
 
-    uint16_t *gpu_idx = (uint16_t *)vrenAllocScratch(nidx * sizeof(uint16_t), 4u);
-    if (!gpu_idx) return;
-    memcpy(gpu_idx, g_vren.batch_indices, nidx * sizeof(uint16_t));
-
-    VrenAttribState saved_attrs[VREN_MAX_ATTRIBS];
-    memcpy(saved_attrs, g_vren.st.attribs, sizeof(saved_attrs));
-    uint16_t saved_client_mask = g_vren.st.client_attr_mask;
-    GLuint   saved_prog        = g_vren.st.active_program;
-
-    g_vren.st.active_program   = bprog;
-    g_vren.st.client_attr_mask = mask;
-    for (uint32_t loc = 0u; loc < VREN_MAX_ATTRIBS; ++loc) {
-        VrenAttribState *a = &g_vren.st.attribs[loc];
-        if (mask & (uint16_t)(1u << loc)) {
-            a->enabled    = true;
-            a->size       = (GLint)g_vren.batch_attr_size[loc];
-            a->type       = g_vren.batch_attr_type[loc];
-            a->normalized = g_vren.batch_attr_norm[loc];
-            a->stride     = (GLsizei)stride;
-            a->eff_stride = stride;
-            a->gxm_fmt    = (uint8_t)mapAttribFormat(a->type, a->normalized);
-            a->pointer    = g_vren.batch_verts + g_vren.batch_attr_off[loc];
-            a->vbo_id     = 0u;
-        } else {
-            a->enabled = false;
-        }
+    vrenGxmEnsureScene();
+    if (!g_vren.in_scene) return;
+    if (g_vren.st.dirty_mask) {
+        vrenStateApplyToGxm();
     }
-    g_vren.st.attrib_layout_dirty = true;
 
-    submitDraw(GL_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, gpu_idx, nidx, 0u, nvtx);
+    uint32_t vbytes = VREN_ALIGN_UP(nvtx * stride, 16u);
+    uint32_t ibytes = nidx * sizeof(uint16_t);
+    uint8_t *staged = (uint8_t *)vrenAllocScratch(vbytes + ibytes, 16u);
+    if (!staged) return;
+    uint16_t *gpu_idx = (uint16_t *)(staged + vbytes);
+    fastCopyUbuf(staged,  g_vren.batch_verts,   nvtx * stride);
+    fastCopyUbuf(gpu_idx, g_vren.batch_indices, ibytes);
 
-    memcpy(g_vren.st.attribs, saved_attrs, sizeof(saved_attrs));
-    g_vren.st.client_attr_mask    = saved_client_mask;
-    g_vren.st.active_program      = saved_prog;
-    g_vren.st.attrib_layout_dirty = true;
+    VrenProgramObj *prog = &g_vren.programs[bprog];
+
+    uint64_t bhash = ((uint64_t)bprog << 32) | ((uint64_t)stride << 16) | (uint64_t)mask;
+    for (uint32_t loc = 0u; loc < VREN_MAX_ATTRIBS; ++loc) {
+        if (!(mask & (uint16_t)(1u << loc))) continue;
+        uint64_t w = (uint64_t)g_vren.batch_attr_size[loc]
+                   | ((uint64_t)g_vren.batch_attr_off[loc] << 8)
+                   | ((uint64_t)g_vren.batch_attr_norm[loc] << 24)
+                   | ((uint64_t)g_vren.batch_attr_type[loc] << 32);
+        bhash ^= w;
+        bhash *= 0x9E3779B97F4A7C15ULL;
+    }
+
+    SceGxmVertexProgram *vp = NULL;
+    if (g_vren.batch_vp &&
+        g_vren.batch_vp_prog == bprog &&
+        g_vren.batch_vp_stride == stride &&
+        g_vren.batch_vp_mask == mask &&
+        g_vren.batch_vp_hash == bhash) {
+        vp = g_vren.batch_vp;
+    } else {
+        SceGxmVertexAttribute attrs[SCE_GXM_MAX_VERTEX_ATTRIBUTES];
+        SceGxmVertexStream    stream;
+        uint32_t attr_count = 0u;
+        stream.stride      = (uint16_t)stride;
+        stream.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
+        for (uint32_t i = 0u; i < prog->reflected_attr_count && attr_count < SCE_GXM_MAX_VERTEX_ATTRIBUTES; ++i) {
+            uint32_t loc = prog->reflected_attrs[i].loc;
+            if (!(mask & (uint16_t)(1u << loc))) continue;
+            attrs[attr_count].streamIndex    = 0u;
+            attrs[attr_count].offset         = g_vren.batch_attr_off[loc];
+            attrs[attr_count].format         = (uint8_t)mapAttribFormat(g_vren.batch_attr_type[loc],
+                                                                        g_vren.batch_attr_norm[loc]);
+            attrs[attr_count].componentCount = g_vren.batch_attr_size[loc];
+            attrs[attr_count].regIndex       = prog->reflected_attrs[i].reg_index;
+            attr_count++;
+        }
+        vp = resolvePatchedVP(prog, attrs, attr_count, &stream, 1u);
+        if (!vp) return;
+        g_vren.batch_vp        = vp;
+        g_vren.batch_vp_prog   = bprog;
+        g_vren.batch_vp_stride = stride;
+        g_vren.batch_vp_mask   = mask;
+        g_vren.batch_vp_hash   = bhash;
+    }
+
+    SceGxmMultisampleMode cur_msaa = activeTargetMsaa();
+    SceGxmFragmentProgram *fp = NULL;
+    if (!g_vren.st.blend_dirty && g_vren.cached_fp &&
+        g_vren.cached_fp_prog == bprog && g_vren.cached_fp_msaa == (uint8_t)cur_msaa) {
+        fp = g_vren.cached_fp;
+    } else {
+        SceGxmBlendInfo blend = vrenStateBuildBlendInfo();
+        fp = resolvePatchedFP(prog, &blend, cur_msaa);
+        if (!fp) return;
+        g_vren.cached_fp      = fp;
+        g_vren.cached_fp_prog = bprog;
+        g_vren.cached_fp_msaa = (uint8_t)cur_msaa;
+    }
+
+    SceGxmContext *ctx = g_vren.gxm_ctx;
+    bool vp_changed = (vp != g_vren.cur_vp);
+    bool fp_changed = (fp != g_vren.cur_fp);
+    if (vp_changed) {
+        sceGxmSetVertexProgram(ctx, vp);
+        g_vren.cur_vp = vp;
+    }
+    if (fp_changed) {
+        sceGxmSetFragmentProgram(ctx, fp);
+        g_vren.cur_fp = fp;
+    }
+    bindProgramUniformsAndSamplers(bprog, prog, vp_changed, fp_changed);
+
+    if (g_vren.cur_stream_ptr[0] != staged) {
+        sceGxmSetVertexStream(ctx, 0, staged);
+        g_vren.cur_stream_ptr[0] = staged;
+    }
+
+    SceGxmPolygonMode want_pm = SCE_GXM_POLYGON_MODE_TRIANGLE_FILL;
+    unsigned int want_w = 0u;
+    if (!g_vren.in_splash && g_vren.ov.wireframe) want_pm = SCE_GXM_POLYGON_MODE_TRIANGLE_LINE;
+    else if (g_vren.st.polygon_mode == GL_LINE)   want_pm = SCE_GXM_POLYGON_MODE_TRIANGLE_LINE;
+    else if (g_vren.st.polygon_mode == GL_POINT)  want_pm = SCE_GXM_POLYGON_MODE_TRIANGLE_POINT;
+    if (want_pm != SCE_GXM_POLYGON_MODE_TRIANGLE_FILL) {
+        float w = (want_pm == SCE_GXM_POLYGON_MODE_TRIANGLE_POINT) ? g_vren.st.point_size : g_vren.st.line_width;
+        int iw = (int)(w + 0.5f);
+        want_w = (unsigned int)(iw < 1 ? 1 : (iw > 16 ? 16 : iw));
+    }
+    if (g_vren.cur_poly_mode != (uint32_t)want_pm) {
+        sceGxmSetFrontPolygonMode(ctx, want_pm);
+        sceGxmSetBackPolygonMode(ctx, want_pm);
+        g_vren.cur_poly_mode = (uint32_t)want_pm;
+    }
+    if (want_w != 0u && g_vren.cur_point_line_w != want_w) {
+        sceGxmSetFrontPointLineWidth(ctx, want_w);
+        sceGxmSetBackPointLineWidth(ctx, want_w);
+        g_vren.cur_point_line_w = want_w;
+    }
+
+    g_vren.frame_client_draws++;
+    if (!g_vren.ov.null_gpu || g_vren.in_splash) {
+        sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, gpu_idx, nidx);
+    }
+    g_vren.drew_in_scene = true;
+    if (g_vren.st.stencil_test && g_vren.scene_fbo != 0 && g_vren.scene_fbo < VREN_MAX_FBOS) {
+        GLuint rbid = g_vren.fbos[g_vren.scene_fbo].depth_rbo;
+        if (rbid != 0 && rbid < VREN_MAX_RBOS) g_vren.rbos[rbid].stencil_written = true;
+    }
+    g_vren.frame_draws++;
+    if (g_vren.last_draw_prog != bprog) {
+        g_vren.last_draw_prog = bprog;
+        g_vren.frame_prog_switches++;
+    }
+    uint32_t tris = (uint32_t)(((uint64_t)nidx * 0xAAAAAAABULL) >> 33);
+    g_vren.frame_tris += tris;
+    if (g_vren.ov.dump_active) {
+        vrenOverlayOnDraw(GL_TRIANGLES, nidx, tris);
+    }
 }
 
 static bool tryBatchDrawArrays(GLenum mode, GLint first, GLsizei count) {
@@ -1863,7 +1997,7 @@ static void drawElementsImpl(GLenum mode, GLsizei count, GLenum type,
         }
         void *staged = vrenAllocScratch(draw_count * idx_size, 4u);
         if (!staged) return;
-        memcpy(staged, src_idx, draw_count * idx_size);
+        fastCopyUbuf(staged, src_idx, draw_count * idx_size);
         gpu_idx  = staged;
         scan_idx = src_idx; /* Scan CPU-cached source instead of uncached scratch RAM */
     }
