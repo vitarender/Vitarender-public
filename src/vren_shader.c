@@ -631,6 +631,12 @@ GLuint glCreateProgram(void) {
 
 void glDeleteProgram(GLuint program) {
     if (program == 0 || program >= VREN_MAX_PROGRAMS || !g_vren.programs[program].used) return;
+    if (g_vren.batch_prog == program) {
+        vrenBatchFlushIfPending();
+        g_vren.batch_layout_valid = false;
+        g_vren.batch_vp           = NULL;
+        g_vren.batch_vp_prog      = 0;
+    }
     if (g_vren.st.active_program == program) g_vren.st.active_program = 0;
     GLuint vs_id = g_vren.programs[program].vs_id;
     GLuint fs_id = g_vren.programs[program].fs_id;
@@ -705,6 +711,12 @@ static void reflectStageUniforms(VrenProgramObj *prog, const SceGxmProgram *gxp,
 
 void glLinkProgram(GLuint program) {
     if (program == 0 || program >= VREN_MAX_PROGRAMS || !g_vren.programs[program].used) return;
+    if (g_vren.batch_prog == program) {
+        vrenBatchFlushIfPending();
+        g_vren.batch_layout_valid = false;
+        g_vren.batch_vp           = NULL;
+        g_vren.batch_vp_prog      = 0;
+    }
     VrenProgramObj *p = &g_vren.programs[program];
     p->linked = false;
     releaseProgramVariants(p, true);

@@ -208,6 +208,14 @@ void vrenTextureDestroyAll(void) {
     free(g_swiz_tmp);
     g_swiz_tmp     = NULL;
     g_swiz_tmp_cap = 0;
+    g_vren.next_free_tex = 1u;
+}
+
+static inline void invalidateCachedGxmTex(const SceGxmTexture *gxm_tex) {
+    for (uint32_t u = 0; u < VREN_MAX_TEX_UNITS; ++u) {
+        if (g_vren.cur_frag_tex[u] == gxm_tex) g_vren.cur_frag_tex[u] = NULL;
+        if (g_vren.cur_vtx_tex[u]  == gxm_tex) g_vren.cur_vtx_tex[u]  = NULL;
+    }
 }
 
 void vrenTextureApplyParams(VrenTextureObj *t) {
@@ -250,11 +258,7 @@ void vrenTextureApplyParams(VrenTextureObj *t) {
 
     sceGxmTextureSetUAddrMode(&t->gxm_tex, u_mode);
     sceGxmTextureSetVAddrMode(&t->gxm_tex, v_mode);
-    for (uint32_t u = 0; u < VREN_MAX_TEX_UNITS; ++u) {
-        if (g_vren.cur_frag_tex[u] == &t->gxm_tex) {
-            g_vren.cur_frag_tex[u] = NULL;
-        }
-    }
+    invalidateCachedGxmTex(&t->gxm_tex);
 }
 
 void vrenTextureReapplyAllParams(void) {
@@ -431,22 +435,32 @@ void glActiveTexture(GLenum texture) {
 
 void glGenTextures(GLsizei n, GLuint *textures) {
     if (n <= 0 || !textures) return;
+    GLuint hint = (g_vren.next_free_tex >= 1u && g_vren.next_free_tex < VREN_MAX_TEXTURES)
+                  ? g_vren.next_free_tex : 1u;
     for (GLsizei k = 0; k < n; ++k) {
         textures[k] = 0;
-        for (GLuint i = 1; i < VREN_MAX_TEXTURES; ++i) {
-            if (!g_vren.textures[i].used) {
-                VrenTextureObj *t = &g_vren.textures[i];
-                memset(t, 0, sizeof(*t));
-                t->used       = true;
-                t->min_filter = GL_LINEAR;
-                t->mag_filter = GL_LINEAR;
-                t->wrap_s     = GL_REPEAT;
-                t->wrap_t     = GL_REPEAT;
-                textures[k]   = i;
-                break;
+        GLuint found = 0u;
+        for (GLuint i = hint; i < VREN_MAX_TEXTURES; ++i) {
+            if (!g_vren.textures[i].used) { found = i; break; }
+        }
+        if (!found) {
+            for (GLuint i = 1u; i < hint; ++i) {
+                if (!g_vren.textures[i].used) { found = i; break; }
             }
         }
+        if (found) {
+            VrenTextureObj *t = &g_vren.textures[found];
+            memset(t, 0, sizeof(*t));
+            t->used       = true;
+            t->min_filter = GL_LINEAR;
+            t->mag_filter = GL_LINEAR;
+            t->wrap_s     = GL_REPEAT;
+            t->wrap_t     = GL_REPEAT;
+            textures[k]   = found;
+            hint          = (found + 1u < VREN_MAX_TEXTURES) ? (found + 1u) : 1u;
+        }
     }
+    g_vren.next_free_tex = hint;
 }
 
 void glDeleteTextures(GLsizei n, const GLuint *textures) {
@@ -464,8 +478,12 @@ void glDeleteTextures(GLsizei n, const GLuint *textures) {
             if (g_vren.st.bound_tex_cube[u] == id) g_vren.st.bound_tex_cube[u] = 0;
         }
         memset(&g_vren.textures[id], 0, sizeof(VrenTextureObj));
+        if (g_vren.next_free_tex == 0u || id < g_vren.next_free_tex) {
+            g_vren.next_free_tex = id;
+        }
     }
     memset(g_vren.cur_frag_tex, 0, sizeof(g_vren.cur_frag_tex));
+    memset(g_vren.cur_vtx_tex,  0, sizeof(g_vren.cur_vtx_tex));
 }
 
 void glBindTexture(GLenum target, GLuint texture) {
@@ -529,22 +547,43 @@ static void copyRowsToTex(uint8_t *dst, uint32_t dst_stride_bytes,
     uint32_t src_pitch = (unpack_align > 1u) ? VREN_ALIGN_UP(src_row, unpack_align) : src_row;
 
     if (!rgb24_to_rgba32 && dst_stride_bytes == src_pitch) {
-        memcpy(dst, src, (size_t)dst_stride_bytes * height);
+        vrenFastCopy(dst, src, (size_t)dst_stride_bytes * height);
         return;
     }
 
+    uint8x16_t a16 = vdupq_n_u8(255u);
+    uint8x8_t  a8  = vdup_n_u8(255u);
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t *s = src + (size_t)y * src_pitch;
         uint8_t       *d = dst + (size_t)y * dst_stride_bytes;
         if (rgb24_to_rgba32) {
-            for (uint32_t x = 0; x < width; ++x) {
-                d[x * 4 + 0] = s[x * 3 + 0];
-                d[x * 4 + 1] = s[x * 3 + 1];
-                d[x * 4 + 2] = s[x * 3 + 2];
-                d[x * 4 + 3] = 255u;
+            uint32_t x = 0u;
+            for (; x + 16u <= width; x += 16u) {
+                uint8x16x3_t rgb = vld3q_u8(s + x * 3u);
+                uint8x16x4_t rgba;
+                rgba.val[0] = rgb.val[0];
+                rgba.val[1] = rgb.val[1];
+                rgba.val[2] = rgb.val[2];
+                rgba.val[3] = a16;
+                vst4q_u8(d + x * 4u, rgba);
+            }
+            for (; x + 8u <= width; x += 8u) {
+                uint8x8x3_t rgb = vld3_u8(s + x * 3u);
+                uint8x8x4_t rgba;
+                rgba.val[0] = rgb.val[0];
+                rgba.val[1] = rgb.val[1];
+                rgba.val[2] = rgb.val[2];
+                rgba.val[3] = a8;
+                vst4_u8(d + x * 4u, rgba);
+            }
+            for (; x < width; ++x) {
+                d[x * 4u + 0u] = s[x * 3u + 0u];
+                d[x * 4u + 1u] = s[x * 3u + 1u];
+                d[x * 4u + 2u] = s[x * 3u + 2u];
+                d[x * 4u + 3u] = 255u;
             }
         } else {
-            memcpy(d, s, src_row);
+            vrenFastCopy(d, s, src_row);
         }
     }
 }
@@ -1010,6 +1049,49 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
         return;
     }
 
+    bool is_full_update = (xoffset == 0 && yoffset == 0 &&
+                           (uint32_t)width == t->width && (uint32_t)height == t->height);
+    bool will_demote_pot = (t->is_swizzled && !t->is_fbo_target && t->mip_count <= 1u &&
+                            !rgb24 && is_full_update && (t->width & 7u) == 0u &&
+                            (bpp == 2u || bpp == 4u));
+
+    /* Protect deferred SGX543 TBDR draws from mid-frame/in-flight CPU texture overwrites */
+    if (!will_demote_pot && !t->is_fbo_target && !t->is_cube && t->mip_count <= 1u && t->alloc_bytes > 0u) {
+        if (t->last_used_frame != g_vren.frame_index) {
+            t->cow_this_frame = 0u;
+        }
+        bool in_open_scene = (g_vren.in_scene && t->last_used_scene == g_vren.scene_serial);
+        bool in_flight     = in_open_scene ||
+                             (t->last_used_frame != 0u &&
+                              (g_vren.frame_index - t->last_used_frame) < g_vren.num_buffers);
+        bool want_cow = (is_full_update && in_flight && t->cow_this_frame < 8u) ||
+                        (!is_full_update && in_open_scene && t->alloc_bytes <= (256u << 10) && t->cow_this_frame < 4u);
+        if (want_cow) {
+            uint32_t min_headroom = t->alloc_bytes * 2u + (2u << 20);
+            void *new_mem = NULL;
+            if (vrenMemFree(VREN_MEM_VRAM) > min_headroom) {
+                new_mem = vrenAllocAligned(t->alloc_bytes, 64u, VREN_MEM_VRAM);
+            }
+            if (!new_mem && vrenMemFree(VREN_MEM_RAM) > min_headroom) {
+                new_mem = vrenAllocAligned(t->alloc_bytes, 64u, VREN_MEM_RAM);
+            }
+            if (new_mem) {
+                if (!is_full_update) {
+                    vrenFastCopy(new_mem, t->data, t->alloc_bytes);
+                }
+                if (sceGxmTextureSetData(&t->gxm_tex, new_mem) == 0) {
+                    vrenDeferredFree(t->data);
+                    t->data            = new_mem;
+                    t->cow_this_frame++;
+                    t->last_used_scene = 0u;
+                    invalidateCachedGxmTex(&t->gxm_tex);
+                } else {
+                    vrenFree(new_mem);
+                }
+            }
+        }
+    }
+
     if (t->is_swizzled) {
         uint32_t align = (uint32_t)g_vren.st.unpack_align;
         uint32_t src_row = (uint32_t)width * (rgb24 ? 3u : bpp);
@@ -1127,7 +1209,7 @@ static void swizzleBlocksBC(uint8_t *dst, uint32_t pbw, uint32_t pbh,
             uint32_t y_off = mortonSpread16(by & mask) | ((pbh > pbw) ? ((by >> k) << shift2) : 0u);
             const uint8_t *srow = src + (size_t)by * bw * 8u;
             for (uint32_t bx = 0; bx < bw; ++bx) {
-                memcpy(dst + (size_t)(y_off | x_lut[bx]) * 8u, srow + (size_t)bx * 8u, 8u);
+                vst1_u8(dst + (size_t)(y_off | x_lut[bx]) * 8u, vld1_u8(srow + (size_t)bx * 8u));
             }
         }
     } else {
@@ -1135,7 +1217,7 @@ static void swizzleBlocksBC(uint8_t *dst, uint32_t pbw, uint32_t pbh,
             uint32_t y_off = mortonSpread16(by & mask) | ((pbh > pbw) ? ((by >> k) << shift2) : 0u);
             const uint8_t *srow = src + (size_t)by * bw * 16u;
             for (uint32_t bx = 0; bx < bw; ++bx) {
-                memcpy(dst + (size_t)(y_off | x_lut[bx]) * 16u, srow + (size_t)bx * 16u, 16u);
+                vst1q_u8(dst + (size_t)(y_off | x_lut[bx]) * 16u, vld1q_u8(srow + (size_t)bx * 16u));
             }
         }
     }

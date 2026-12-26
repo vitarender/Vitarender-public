@@ -305,7 +305,10 @@ static void loadPerGameConfig(void) {
             else if (strcmp(p, "hud_cpu")    == 0)                         g_vren.ov.hud_show_cpu   = (val != 0);
             else if (strcmp(p, "hud_gpu")    == 0)                         g_vren.ov.hud_show_gpu   = (val != 0);
             else if (strcmp(p, "hud_mem")    == 0)                         g_vren.ov.hud_show_mem   = (val != 0);
-            else if (strcmp(p, "vsync")      == 0 && val >= 0 && val <= 2) g_vren.ov.vsync_mode     = val;
+            else if (strcmp(p, "vsync")      == 0 && val >= 0 && val <= 2) {
+                g_vren.ov.vsync_mode     = val;
+                g_vren.ov.vsync_user_set = (val != (g_vren.cfg.wait_vblank ? 0 : 1));
+            }
             else if (strcmp(p, "clock")      == 0 && val >= 0 && val <= 2) g_vren.ov.clock_preset   = val;
             else if (strcmp(p, "tex_filter") == 0 && val >= 0 && val <= 2) g_vren.ov.tex_filter     = val;
             else if (strcmp(p, "msaa")       == 0 && val >= 0 && val <= 3) g_vren.ov.msaa_override      = val;
@@ -711,7 +714,8 @@ void vrenOverlayGetThemeRgb(float *r, float *g, float *b) {
 
 void vrenSetVsyncMode(int mode) {
     if (mode < 0 || mode > 2) return;
-    g_vren.ov.vsync_mode = mode;
+    g_vren.ov.vsync_mode     = mode;
+    g_vren.ov.vsync_user_set = (mode != (g_vren.cfg.wait_vblank ? 0 : 1));
 }
 
 void vrenSetOverlayHudMode(int mode) {
@@ -807,7 +811,7 @@ static void captureScreenshotJpg(void) {
     uint8_t *copy    = job ? (uint8_t *)malloc((size_t)w * (size_t)h * 4u) : NULL;
     if (job && copy) {
         for (uint32_t y = 0; y < h; ++y) {
-            memcpy(copy + (size_t)y * w * 4u, fb + (size_t)y * stride * 4u, (size_t)w * 4u);
+            vrenFastCopy(copy + (size_t)y * w * 4u, fb + (size_t)y * stride * 4u, (size_t)w * 4u);
         }
         job->pixels = copy;
         job->width  = w;
@@ -816,8 +820,14 @@ static void captureScreenshotJpg(void) {
         snprintf(job->short_label, sizeof(job->short_label), "%s", short_lbl);
 
         g_shot_busy = 1;
+        int fb_aff = SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2;
+        int aff    = vrenBgCpuAffinity(fb_aff);
         SceUID thid = sceKernelCreateThread("VREN_JPG", screenshotWorkerThread,
-                                            0x10000100, 0x10000, 0, 0, NULL);
+                                            0x10000100, 0x10000, 0, aff, NULL);
+        if (thid < 0 && aff != fb_aff) {
+            thid = sceKernelCreateThread("VREN_JPG", screenshotWorkerThread,
+                                         0x10000100, 0x10000, 0, fb_aff, NULL);
+        }
         if (thid >= 0) {
             if (sceKernelStartThread(thid, sizeof(job), &job) >= 0) {
                 g_shot_flash_frames = 6;
@@ -916,8 +926,14 @@ static bool liveLogStart(void) {
         sceKernelCreateLwMutex(&g_llog_mtx, "vren_llog", 0, 0, NULL);
         g_llog_mtx_ready = true;
     }
+    int fb_aff = SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2;
+    int aff    = vrenBgCpuAffinity(fb_aff);
     g_llog_thr = sceKernelCreateThread("VREN_LOG", liveLogWorkerThread,
-                                       0x10000100, 0x4000, 0, 0, NULL);
+                                       0x10000100, 0x4000, 0, aff, NULL);
+    if (g_llog_thr < 0 && aff != fb_aff) {
+        g_llog_thr = sceKernelCreateThread("VREN_LOG", liveLogWorkerThread,
+                                           0x10000100, 0x4000, 0, fb_aff, NULL);
+    }
     if (g_llog_thr >= 0) {
         sceKernelStartThread(g_llog_thr, 0, NULL);
     }
@@ -1527,6 +1543,7 @@ void vrenOverlayEndUi(void) {
     g_vren.st.dirty_mask          = VREN_DIRTY_ALL;
     g_vren.st.blend_dirty         = true;
     g_vren.st.attrib_layout_dirty = true;
+    g_vren.batch_layout_valid     = false;
     g_vren.cached_vp_valid        = false;
     g_vren.cached_fp              = NULL;
     g_ui_vcount = 0;
@@ -2315,6 +2332,7 @@ static void resetAllSettingsToDefaults(void) {
     g_vren.ov.touch_shot_enabled = true;
     g_vren.ov.ui_theme           = VREN_THEME_GAME_DEFAULT;
     g_vren.ov.vsync_mode         = g_vren.cfg.wait_vblank ? 0 : 1;
+    g_vren.ov.vsync_user_set     = false;
     g_vren.ov.clock_preset       = 0;
     g_vren.ov.tex_filter         = 0;
     vrenTextureReapplyAllParams();
@@ -2454,7 +2472,8 @@ static void applyMenuAction(int tab, int idx, int dir) {
         if (idx < GOPT_BUILTIN_COUNT) {
             switch (idx) {
                 case GOPT_VSYNC:
-                    g_vren.ov.vsync_mode = (g_vren.ov.vsync_mode + dir + 3) % 3;
+                    g_vren.ov.vsync_mode     = (g_vren.ov.vsync_mode + dir + 3) % 3;
+                    g_vren.ov.vsync_user_set = (g_vren.ov.vsync_mode != (g_vren.cfg.wait_vblank ? 0 : 1));
                     savePerGameConfig(false);
                     break;
                 case GOPT_CLOCKS:
@@ -2709,7 +2728,7 @@ static void getRowLabelAndValue(int tab, int idx, char *label, size_t lcap,
                 case GOPT_VSYNC:
                     snprintf(label, lcap, "Target FPS / V-Sync");
                     snprintf(val, vcap, "%s", k_vsync[g_vren.ov.vsync_mode]);
-                    *is_active = (g_vren.ov.vsync_mode != 0);
+                    *is_active = (g_vren.ov.vsync_mode != (g_vren.cfg.wait_vblank ? 0 : 1));
                     break;
                 case GOPT_MSAA:
                     snprintf(label, lcap, "Anti-Aliasing (MSAA)");
@@ -3320,8 +3339,13 @@ static void pollHudTouchScreenshot(void) {
     g_touch_prev = touching;
 }
 
-void vrenOverlayRender(void) {
-    if (!g_vren.ov.ready) return;
+#ifdef VREN_DEV_TOOLS
+static char g_frame_dev_status[128];
+static bool g_frame_has_dev_status = false;
+#endif
+
+bool vrenOverlayUpdate(void) {
+    if (!g_vren.ov.ready) return false;
 
     if (g_shot_toast_ready) {
         g_shot_toast_ready = 0;
@@ -3373,14 +3397,17 @@ void vrenOverlayRender(void) {
     bool need_draw = (g_vren.ov.hud_mode != 0) || g_vren.ov.menu_open ||
                      (g_toast_frames > 0) || (g_shot_flash_frames > 0);
 #ifdef VREN_DEV_TOOLS
-    char dev_status[128];
-    bool has_dev_status = buildDevStatusString(dev_status, sizeof(dev_status));
-    if (g_perf_rec_on || has_dev_status) need_draw = true;
+    g_frame_has_dev_status = buildDevStatusString(g_frame_dev_status, sizeof(g_frame_dev_status));
+    if (g_perf_rec_on || g_frame_has_dev_status) need_draw = true;
 #endif
     if (!need_draw) {
         g_hud_rect_valid = false;
-        return;
     }
+    return need_draw;
+}
+
+void vrenOverlayDraw(void) {
+    if (!g_vren.ov.ready) return;
 
     vrenOverlayBeginUi();
 
@@ -3404,8 +3431,8 @@ void vrenOverlayRender(void) {
     }
 
 #ifdef VREN_DEV_TOOLS
-    if (has_dev_status && !devStatusAttachedToBottomHud()) {
-        drawDevStatusCornerPill(dev_status);
+    if (g_frame_has_dev_status && !devStatusAttachedToBottomHud()) {
+        drawDevStatusCornerPill(g_frame_dev_status);
     }
     if (g_perf_rec_on && !g_vren.ov.menu_open) {
         char rec[48];
@@ -3436,4 +3463,10 @@ void vrenOverlayRender(void) {
     }
 
     vrenOverlayEndUi();
+}
+
+void vrenOverlayRender(void) {
+    if (vrenOverlayUpdate()) {
+        vrenOverlayDraw();
+    }
 }

@@ -35,6 +35,47 @@ void vrenFboDestroyAll(void) {
             memset(&g_vren.rbos[i], 0, sizeof(VrenRenderbufferObj));
         }
     }
+    if (g_vren.fbo_aux_ds_data) {
+        vrenFree(g_vren.fbo_aux_ds_data);
+        g_vren.fbo_aux_ds_data = NULL;
+    }
+    g_vren.fbo_aux_ds_w  = 0u;
+    g_vren.fbo_aux_ds_h  = 0u;
+    g_vren.next_free_fbo = 1u;
+    g_vren.next_free_rbo = 1u;
+}
+
+SceGxmDepthStencilSurface *vrenFboAcquireAuxDs(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *out_ds) {
+    if (!out_ds || w == 0u || h == 0u) return NULL;
+    uint32_t aw = VREN_ALIGN_UP(w, SCE_GXM_TILE_SIZEX);
+    uint32_t ah = VREN_ALIGN_UP(h, SCE_GXM_TILE_SIZEY);
+    if (!g_vren.fbo_aux_ds_data || aw > g_vren.fbo_aux_ds_w || ah > g_vren.fbo_aux_ds_h) {
+        uint32_t nw = (aw > g_vren.fbo_aux_ds_w) ? aw : g_vren.fbo_aux_ds_w;
+        uint32_t nh = (ah > g_vren.fbo_aux_ds_h) ? ah : g_vren.fbo_aux_ds_h;
+        uint32_t bytes = nw * nh * 4u;
+        void *mem = vrenAllocAligned(bytes, 256u, VREN_MEM_VRAM);
+        if (!mem) mem = vrenAllocAligned(bytes, 256u, VREN_MEM_RAM);
+        if (!mem) return NULL;
+        if (g_vren.fbo_aux_ds_data) {
+            vrenDeferredFree(g_vren.fbo_aux_ds_data);
+        }
+        g_vren.fbo_aux_ds_data = mem;
+        g_vren.fbo_aux_ds_w    = nw;
+        g_vren.fbo_aux_ds_h    = nh;
+    }
+    if (sceGxmDepthStencilSurfaceInit(out_ds,
+                                      SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+                                      SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
+                                      g_vren.fbo_aux_ds_w,
+                                      g_vren.fbo_aux_ds_data,
+                                      NULL) < 0) {
+        return NULL;
+    }
+    sceGxmDepthStencilSurfaceSetForceLoadMode(out_ds, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+    sceGxmDepthStencilSurfaceSetForceStoreMode(out_ds, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
+    vrenGxmSetBgDepthVfp(out_ds, 1.0f);
+    sceGxmDepthStencilSurfaceSetBackgroundStencil(out_ds, 0);
+    return out_ds;
 }
 
 void vrenFboInvalidateAll(void) {
@@ -226,17 +267,27 @@ bool vrenFboEnsureReady(VrenFramebufferObj *f) {
 
 void glGenRenderbuffers(GLsizei n, GLuint *renderbuffers) {
     if (n <= 0 || !renderbuffers) return;
+    GLuint hint = (g_vren.next_free_rbo >= 1u && g_vren.next_free_rbo < VREN_MAX_RBOS)
+                  ? g_vren.next_free_rbo : 1u;
     for (GLsizei k = 0; k < n; ++k) {
         renderbuffers[k] = 0;
-        for (GLuint i = 1; i < VREN_MAX_RBOS; ++i) {
-            if (!g_vren.rbos[i].used) {
-                memset(&g_vren.rbos[i], 0, sizeof(VrenRenderbufferObj));
-                g_vren.rbos[i].used = true;
-                renderbuffers[k]   = i;
-                break;
+        GLuint found = 0u;
+        for (GLuint i = hint; i < VREN_MAX_RBOS; ++i) {
+            if (!g_vren.rbos[i].used) { found = i; break; }
+        }
+        if (!found) {
+            for (GLuint i = 1u; i < hint; ++i) {
+                if (!g_vren.rbos[i].used) { found = i; break; }
             }
         }
+        if (found) {
+            memset(&g_vren.rbos[found], 0, sizeof(VrenRenderbufferObj));
+            g_vren.rbos[found].used = true;
+            renderbuffers[k]        = found;
+            hint                    = (found + 1u < VREN_MAX_RBOS) ? (found + 1u) : 1u;
+        }
     }
+    g_vren.next_free_rbo = hint;
 }
 
 void glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers) {
@@ -250,6 +301,9 @@ void glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers) {
         vrenFboNotifyRboChanged(id, true);
         if (g_vren.st.bound_rbo == id) g_vren.st.bound_rbo = 0;
         memset(&g_vren.rbos[id], 0, sizeof(VrenRenderbufferObj));
+        if (g_vren.next_free_rbo == 0u || id < g_vren.next_free_rbo) {
+            g_vren.next_free_rbo = id;
+        }
     }
 }
 
@@ -314,18 +368,28 @@ void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, 
 
 void glGenFramebuffers(GLsizei n, GLuint *framebuffers) {
     if (n <= 0 || !framebuffers) return;
+    GLuint hint = (g_vren.next_free_fbo >= 1u && g_vren.next_free_fbo < VREN_MAX_FBOS)
+                  ? g_vren.next_free_fbo : 1u;
     for (GLsizei k = 0; k < n; ++k) {
         framebuffers[k] = 0;
-        for (GLuint i = 1; i < VREN_MAX_FBOS; ++i) {
-            if (!g_vren.fbos[i].used) {
-                memset(&g_vren.fbos[i], 0, sizeof(VrenFramebufferObj));
-                g_vren.fbos[i].used  = true;
-                g_vren.fbos[i].dirty = true;
-                framebuffers[k]     = i;
-                break;
+        GLuint found = 0u;
+        for (GLuint i = hint; i < VREN_MAX_FBOS; ++i) {
+            if (!g_vren.fbos[i].used) { found = i; break; }
+        }
+        if (!found) {
+            for (GLuint i = 1u; i < hint; ++i) {
+                if (!g_vren.fbos[i].used) { found = i; break; }
             }
         }
+        if (found) {
+            memset(&g_vren.fbos[found], 0, sizeof(VrenFramebufferObj));
+            g_vren.fbos[found].used  = true;
+            g_vren.fbos[found].dirty = true;
+            framebuffers[k]          = found;
+            hint                     = (found + 1u < VREN_MAX_FBOS) ? (found + 1u) : 1u;
+        }
     }
+    g_vren.next_free_fbo = hint;
 }
 
 void glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers) {
@@ -340,6 +404,9 @@ void glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers) {
         }
         releaseFboResources(&g_vren.fbos[id], true);
         memset(&g_vren.fbos[id], 0, sizeof(VrenFramebufferObj));
+        if (g_vren.next_free_fbo == 0u || id < g_vren.next_free_fbo) {
+            g_vren.next_free_fbo = id;
+        }
     }
 }
 
@@ -455,11 +522,16 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
             int sx0 = (x < 0) ? 0 : x;
             int sx1 = ((x + width) > (int)fb_w) ? (int)fb_w : (x + width);
             if (sx1 <= sx0) continue;
-            uint32_t *dst32 = (uint32_t *)(dst + (size_t)row * row_stride + (size_t)(sx0 - x) * 4u);
-            for (int sx = sx0; sx < sx1; ++sx) {
+            uint8_t *dst_row = dst + (size_t)row * row_stride + (size_t)(sx0 - x) * 4u;
+            int sx = sx0;
+            while (sx < sx1) {
                 uint32_t tx = (uint32_t)sx >> 5;
-                uint32_t idx = ((ty * tiles_x + tx) << 10) | ly | ((uint32_t)sx & 31u);
-                dst32[sx - sx0] = src32[idx];
+                uint32_t lx = (uint32_t)sx & 31u;
+                int chunk = 32 - (int)lx;
+                if (sx + chunk > sx1) chunk = sx1 - sx;
+                uint32_t idx = ((ty * tiles_x + tx) << 10) | ly | lx;
+                vrenFastCopy(dst_row + (size_t)(sx - sx0) * 4u, &src32[idx], (size_t)chunk * 4u);
+                sx += chunk;
             }
         }
     } else {
@@ -470,9 +542,9 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
             int sx0 = (x < 0) ? 0 : x;
             int sx1 = ((x + width) > (int)fb_w) ? (int)fb_w : (x + width);
             if (sx1 <= sx0) continue;
-            memcpy(dst + (size_t)row * row_stride + (size_t)(sx0 - x) * 4u,
-                   src_base + ((size_t)mem_y * (size_t)stride_px + (size_t)sx0) * 4u,
-                   (size_t)(sx1 - sx0) * 4u);
+            vrenFastCopy(dst + (size_t)row * row_stride + (size_t)(sx0 - x) * 4u,
+                         src_base + ((size_t)mem_y * (size_t)stride_px + (size_t)sx0) * 4u,
+                         (size_t)(sx1 - sx0) * 4u);
         }
     }
 }

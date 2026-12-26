@@ -9,6 +9,29 @@
 
 VrenRuntime g_vren;
 
+static int g_core3_state = -1; /* -1 = unprobed, 0 = absent, 1 = available */
+
+static int core3ProbeFn(SceSize args, void *argp) {
+    (void)args;
+    (void)argp;
+    return 0;
+}
+
+bool vrenHasCore3(void) {
+    int st = g_core3_state;
+    if (st >= 0) return st != 0;
+    SceUID t = sceKernelCreateThread("c3_probe", core3ProbeFn,
+                                     0x10000100, 0x1000, 0,
+                                     (int)VREN_CPU_MASK_CORE3, NULL);
+    if (t >= 0) {
+        sceKernelDeleteThread(t);
+        g_core3_state = 1;
+    } else {
+        g_core3_state = 0;
+    }
+    return g_core3_state != 0;
+}
+
 /* Display queue callback executed by SceGxm display thread */
 static void vrenDisplayCallback(const void *callback_data) {
     const VrenDisplayPayload *p = (const VrenDisplayPayload *)callback_data;
@@ -471,8 +494,13 @@ void vrenGxmGetActiveTargetSize(uint32_t *out_w, uint32_t *out_h, bool *out_is_f
 void vrenGxmEndCurrentScene(void) {
     vrenBatchFlushIfPending();
     if (!g_vren.in_scene || !g_vren.gxm_ctx) return;
+    if (g_vren.scene_fbo == 0 && !g_vren.heartbeat_sent_in_frame) {
+        sceGxmPadHeartbeat(&g_vren.fb_surface[g_vren.back_buf], g_vren.fb_sync[g_vren.back_buf]);
+        g_vren.heartbeat_sent_in_frame = true;
+    }
     sceGxmEndScene(g_vren.gxm_ctx, NULL, NULL);
     g_vren.in_scene            = false;
+    g_vren.scene_has_ds        = false;
     g_vren.drew_in_scene       = false;
     g_vren.scissor_mask_valid  = false;
     g_vren.scissor_mask_active = false;
@@ -481,6 +509,23 @@ void vrenGxmEndCurrentScene(void) {
 
 void vrenSetFboDepthStore(bool enable) {
     g_vren.fbo_depth_store_off = !enable;
+}
+
+static bool fboHasUnalignedScissor(uint32_t rt_w, uint32_t rt_h) {
+    if (!g_vren.st.scissor_enabled) return false;
+    int x0 = g_vren.st.sc_x;
+    int y0 = g_vren.st.sc_y;
+    int x1 = x0 + g_vren.st.sc_w;
+    int y1 = y0 + g_vren.st.sc_h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)rt_w) x1 = (int)rt_w;
+    if (y1 > (int)rt_h) y1 = (int)rt_h;
+    if (x1 <= x0 || y1 <= y0) return false;
+    return (((uint32_t)x0 & 31u) != 0u) ||
+           (((uint32_t)y0 & 31u) != 0u) ||
+           (((uint32_t)x1 & 31u) != 0u && (uint32_t)x1 < rt_w) ||
+           (((uint32_t)y1 & 31u) != 0u && (uint32_t)y1 < rt_h);
 }
 
 void vrenGxmEnsureScene(void) {
@@ -492,6 +537,7 @@ void vrenGxmEnsureScene(void) {
 
     GLuint fid = g_vren.st.bound_fbo;
     int r = 0;
+    bool has_ds = false;
     if (fid != 0) {
         if (fid >= VREN_MAX_FBOS || !g_vren.fbos[fid].used || !vrenFboEnsureReady(&g_vren.fbos[fid])) {
             g_vren.st.last_error = GL_INVALID_FRAMEBUFFER_OPERATION;
@@ -513,9 +559,18 @@ void vrenGxmEnsureScene(void) {
             } else {
                 sceGxmDepthStencilSurfaceSetForceLoadMode(ds, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
             }
+        } else if (f->msaa_mode == SCE_GXM_MULTISAMPLE_NONE &&
+                   (f->need_aux_ds || fboHasUnalignedScissor(f->width, f->height))) {
+            f->need_aux_ds = true;
+            ds = vrenFboAcquireAuxDs(f->width, f->height, &f->aux_ds_surface);
+            if (ds) {
+                vrenGxmSetBgDepthVfp(ds, g_vren.st.clear_depth);
+                sceGxmDepthStencilSurfaceSetBackgroundStencil(ds, (unsigned char)(g_vren.st.clear_stencil & 0xFF));
+            }
         }
         r = sceGxmBeginScene(g_vren.gxm_ctx, 0, f->rt, NULL, NULL, NULL, &f->color_surface, ds);
         g_vren.scene_fbo = fid;
+        has_ds = (ds != NULL);
     } else {
         vrenGxmSetBgDepthVfp(&g_vren.depth_surface, g_vren.st.clear_depth);
         sceGxmDepthStencilSurfaceSetBackgroundStencil(&g_vren.depth_surface, (unsigned char)(g_vren.st.clear_stencil & 0xFF));
@@ -524,14 +579,18 @@ void vrenGxmEnsureScene(void) {
                              &g_vren.fb_surface[g_vren.back_buf],
                              &g_vren.depth_surface);
         g_vren.scene_fbo = 0;
+        has_ds = true;
     }
     if (r < 0) {
         vrenLog("gxm: sceGxmBeginScene(fbo=%u) failed: 0x%08X", g_vren.scene_fbo, r);
         return;
     }
+    if (++g_vren.scene_serial == 0u) g_vren.scene_serial = 1u;
+    if (g_vren.scene_fbo == 0) g_vren.main_fb_scenes_in_frame++;
     g_vren.scene_bg_depth      = g_vren.st.clear_depth;
     g_vren.scene_bg_stencil    = (uint8_t)(g_vren.st.clear_stencil & 0xFF);
     g_vren.in_scene            = true;
+    g_vren.scene_has_ds        = has_ds;
     g_vren.drew_in_scene       = false;
     g_vren.scissor_mask_valid  = false;
     g_vren.scissor_mask_active = false;
@@ -642,6 +701,7 @@ bool vrenInit(const VrenConfig *user_cfg) {
     else          vrenDefaultConfig(&cfg);
     g_vren.cfg = cfg;
     g_vren.batch_enabled = cfg.enable_auto_batch;
+    (void)vrenHasCore3();
 
     /* Resolve app title ID early so persistent disk .gxp shader cache uses <TITLEID> immediately */
     if (sceAppMgrAppParamGetString(0, 12, g_vren.ov.title_id, sizeof(g_vren.ov.title_id)) < 0 ||
@@ -650,7 +710,9 @@ bool vrenInit(const VrenConfig *user_cfg) {
     }
 
     vrenLogInit(cfg.log_path);
-    vrenLog("VitaRender v%d.%d.%d starting...", VREN_VERSION_MAJOR, VREN_VERSION_MINOR, VREN_VERSION_PATCH);
+    vrenLog("VitaRender v%d.%d.%d starting (core3=%d)...",
+            VREN_VERSION_MAJOR, VREN_VERSION_MINOR, VREN_VERSION_PATCH,
+            vrenHasCore3() ? 1 : 0);
 
     if (!vrenGxmInit(&cfg)) {
         vrenLog("VitaRender init failed");
@@ -703,6 +765,9 @@ bool vrenIsInitialized(void) {
 
 void vrenSetWaitVblank(bool enable) {
     g_vren.cfg.wait_vblank = enable;
+    if (!g_vren.ov.vsync_user_set) {
+        g_vren.ov.vsync_mode = enable ? 0 : 1;
+    }
 }
 
 void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
@@ -712,28 +777,38 @@ void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
     if (g_vren.in_scene && g_vren.scene_fbo != 0) {
         vrenGxmEndCurrentScene();
     }
-    GLuint prev_fbo = g_vren.st.bound_fbo;
-    g_vren.st.bound_fbo = 0;
-    vrenGxmEnsureScene();
-    if (!g_vren.in_scene) {
-        g_vren.st.bound_fbo = prev_fbo;
-        return;
-    }
 
-    /* Render in-game stats HUD & SELECT options overlay over the screen framebuffer */
+    /* Update telemetry and menu input before opening a scene so idle HUD=Off frames skip empty scenes */
+    bool ov_need_draw = false;
     if (!g_vren.in_splash && g_vren.cfg.enable_overlay && g_vren.ov.ready) {
-        vrenOverlayRender();
+        ov_need_draw = vrenOverlayUpdate();
     }
 
-    vrenBatchFlushIfPending();
-    sceGxmPadHeartbeat(&g_vren.fb_surface[g_vren.back_buf], g_vren.fb_sync[g_vren.back_buf]);
-    sceGxmEndScene(g_vren.gxm_ctx, NULL, NULL);
-    g_vren.in_scene            = false;
-    g_vren.drew_in_scene       = false;
-    g_vren.scissor_mask_valid  = false;
-    g_vren.scissor_mask_active = false;
-    g_vren.scissor_bit_dirty   = false;
-    g_vren.st.bound_fbo        = prev_fbo;
+    GLuint prev_fbo = g_vren.st.bound_fbo;
+    if (g_vren.in_scene || ov_need_draw || g_vren.main_fb_scenes_in_frame == 0u) {
+        g_vren.st.bound_fbo = 0;
+        vrenGxmEnsureScene();
+        if (!g_vren.in_scene) {
+            g_vren.st.bound_fbo = prev_fbo;
+            return;
+        }
+        if (ov_need_draw) {
+            vrenOverlayDraw();
+        }
+        vrenBatchFlushIfPending();
+        if (!g_vren.heartbeat_sent_in_frame) {
+            sceGxmPadHeartbeat(&g_vren.fb_surface[g_vren.back_buf], g_vren.fb_sync[g_vren.back_buf]);
+            g_vren.heartbeat_sent_in_frame = true;
+        }
+        sceGxmEndScene(g_vren.gxm_ctx, NULL, NULL);
+        g_vren.in_scene            = false;
+        g_vren.scene_has_ds        = false;
+        g_vren.drew_in_scene       = false;
+        g_vren.scissor_mask_valid  = false;
+        g_vren.scissor_mask_active = false;
+        g_vren.scissor_bit_dirty   = false;
+        g_vren.st.bound_fbo        = prev_fbo;
+    }
 
     if (update_common_dialog) {
         SceCommonDialogUpdateParam up;
@@ -751,9 +826,15 @@ void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
 
     int wait_vb = (wait_vblank && g_vren.cfg.wait_vblank) ? 1 : 0;
     if (!g_vren.in_splash && g_vren.cfg.enable_overlay && g_vren.ov.ready) {
-        if (g_vren.ov.vsync_mode == 1)      wait_vb = 0; /* Uncapped  */
-        else if (g_vren.ov.vsync_mode == 2) wait_vb = 2; /* Lock 30   */
-        else                                wait_vb = 1; /* V-Sync 60 */
+        if (!wait_vblank && !g_vren.ov.vsync_user_set) {
+            wait_vb = 0;
+        } else if (g_vren.ov.vsync_mode == 1) {
+            wait_vb = 0; /* Uncapped  */
+        } else if (g_vren.ov.vsync_mode == 2) {
+            wait_vb = 2; /* Lock 30   */
+        } else {
+            wait_vb = 1; /* V-Sync 60 */
+        }
     }
 
     /* Enforce strict 30.0 FPS pacing (33,333 us) in Lock30 mode on both Vita HW & Vita3K */
@@ -784,6 +865,8 @@ void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
     g_vren.front_buf = g_vren.back_buf;
     g_vren.back_buf  = (g_vren.back_buf + 1u) % g_vren.num_buffers;
     g_vren.frame_index++;
+    g_vren.main_fb_scenes_in_frame = 0u;
+    g_vren.heartbeat_sent_in_frame = false;
     g_vren.frame_draws         = 0;
     g_vren.frame_tris          = 0;
     g_vren.frame_fbo_switches  = 0;

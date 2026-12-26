@@ -683,25 +683,32 @@ uint32_t vrenGcPendingCount(void) {
 
 void vrenScratchBeginFrame(uint64_t frame_index) {
     if (g_scratch_num_slots == 0) return;
-    g_scratch_cur_slot   = (uint32_t)(frame_index % g_scratch_num_slots);
-    g_scratch_cur_offset = 0;
+    __atomic_store_n(&g_scratch_cur_slot, (uint32_t)(frame_index % g_scratch_num_slots), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_scratch_cur_offset, 0u, __ATOMIC_RELEASE);
 }
 
 void *vrenAllocScratch(uint32_t size, uint32_t alignment) {
     if (!g_scratch_base || size == 0) return NULL;
     if (alignment < 4u) alignment = 4u;
-    uint32_t off = VREN_ALIGN_UP(g_scratch_cur_offset, alignment);
-    if (off < g_scratch_cur_offset || off > g_scratch_per_frame || size > g_scratch_per_frame - off) {
-        vrenLog("mem: scratch ring overflow (used=%u req=%u cap=%u)",
-               g_scratch_cur_offset, size, g_scratch_per_frame);
-        return NULL;
+    uint32_t cur = __atomic_load_n(&g_scratch_cur_offset, __ATOMIC_RELAXED);
+    for (;;) {
+        uint32_t off = VREN_ALIGN_UP(cur, alignment);
+        if (off < cur || off > g_scratch_per_frame || size > g_scratch_per_frame - off) {
+            vrenLog("mem: scratch ring overflow (used=%u req=%u cap=%u)",
+                   cur, size, g_scratch_per_frame);
+            return NULL;
+        }
+        uint32_t next = off + size;
+        if (__atomic_compare_exchange_n(&g_scratch_cur_offset, &cur, next,
+                                        true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            uint32_t slot = __atomic_load_n(&g_scratch_cur_slot, __ATOMIC_ACQUIRE);
+            return g_scratch_base + (slot * g_scratch_per_frame) + off;
+        }
     }
-    g_scratch_cur_offset = off + size;
-    return g_scratch_base + (g_scratch_cur_slot * g_scratch_per_frame) + off;
 }
 
 uint32_t vrenScratchUsed(void) {
-    return g_scratch_cur_offset;
+    return __atomic_load_n(&g_scratch_cur_offset, __ATOMIC_RELAXED);
 }
 
 uint32_t vrenScratchCapacity(void) {

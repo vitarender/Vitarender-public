@@ -368,12 +368,17 @@ void vrenSplashRun(void) {
     g_vren.cfg.wait_vblank = true;
     g_vren.in_splash       = true;
 
-    /* Start decoding the boot chime on Core 1 in parallel with shader compilation */
+    /* Start decoding the boot chime on Core 3 (or Core 1 fallback) in parallel with shader compilation */
     SpAudioState aud_state = { 0, 0 };
     SceUID aud_thid = -1;
     if (g_vren.ov.splash_sound) {
+        int aff = vrenBgCpuAffinity(SCE_KERNEL_CPU_MASK_USER_1);
         aud_thid = sceKernelCreateThread("VREN_SFX", spBootAudioThread,
-                                         0x40, 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+                                         0x40, 0x10000, 0, aff, NULL);
+        if (aud_thid < 0 && aff != SCE_KERNEL_CPU_MASK_USER_1) {
+            aud_thid = sceKernelCreateThread("VREN_SFX", spBootAudioThread,
+                                             0x40, 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+        }
         if (aud_thid >= 0) {
             SpAudioState *aud_arg = &aud_state;
             if (sceKernelStartThread(aud_thid, sizeof(aud_arg), &aud_arg) < 0) {

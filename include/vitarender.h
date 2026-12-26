@@ -104,6 +104,10 @@ bool vrenInit(const VrenConfig *cfg);
 void vrenShutdown(void);
 bool vrenIsInitialized(void);
 
+/* 4th Cortex-A9 core detection (available when CapUnlocker is installed) */
+#define VREN_CPU_MASK_CORE3 0x00080000u
+bool vrenHasCore3(void);
+
 /* Frame presentation & synchronization */
 void vrenSwapBuffers(bool wait_vblank);
 void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog);

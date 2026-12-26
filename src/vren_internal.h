@@ -4,6 +4,8 @@
 #include "vitarender.h"
 #include "vren_gl.h"
 
+#include <arm_neon.h>
+#include <string.h>
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
 #include <psp2/display.h>
@@ -72,6 +74,9 @@ typedef struct VrenTextureObj {
     GLint                mag_filter;
     GLint                wrap_s;
     GLint                wrap_t;
+    uint32_t             last_used_scene;
+    uint64_t             last_used_frame;
+    uint8_t              cow_this_frame;
 } VrenTextureObj;
 
 /* Renderbuffer object (depth/stencil) */
@@ -98,6 +103,8 @@ typedef struct VrenFramebufferObj {
     SceGxmMultisampleMode msaa_mode;
     SceGxmRenderTarget   *rt;
     SceGxmColorSurface    color_surface;
+    SceGxmDepthStencilSurface aux_ds_surface;
+    bool                  need_aux_ds;
     bool                  rt_valid;
     bool                  dirty;
 } VrenFramebufferObj;
@@ -275,6 +282,8 @@ typedef struct VrenState {
     uint32_t  dirty_mask;
     bool      blend_dirty;
     bool      attrib_layout_dirty;
+    uint32_t  attrib_ptr_gen;
+    uint32_t  attrib_fmt_gen;
     SceGxmBlendInfo cached_blend;
     uint32_t  cached_blend_key;
 } VrenState;
@@ -331,12 +340,19 @@ typedef struct VrenRuntime {
     bool                  in_scene;
     bool                  drew_in_scene;
     bool                  in_splash;
+    bool                  scene_has_ds;
+    bool                  heartbeat_sent_in_frame;
     bool                  fbo_depth_store_off;
     bool                  scissor_mask_valid;
     bool                  scissor_mask_active;
     bool                  scissor_bit_dirty;
     int                   scissor_mask_rect[4];
     GLuint                scene_fbo;
+    uint32_t              scene_serial;
+    uint32_t              main_fb_scenes_in_frame;
+    void                 *fbo_aux_ds_data;
+    uint32_t              fbo_aux_ds_w;
+    uint32_t              fbo_aux_ds_h;
     float                 scene_bg_depth;
     uint8_t               scene_bg_stencil;
     uint64_t              frame_index;
@@ -388,6 +404,7 @@ typedef struct VrenRuntime {
         bool     hud_show_gpu;    /* Show GPU/Temp in HUD                         */
         bool     hud_show_mem;    /* Show VRAM/RAM in HUD                         */
         int      vsync_mode;      /* 0=VSync60, 1=Uncapped, 2=Lock30              */
+        bool     vsync_user_set;  /* True if user/config explicitly overrode VSync*/
         int      clock_preset;    /* 0=AppDefault, 1=Balanced, 2=Max              */
         int      tex_filter;      /* 0=AppDefault, 1=ForceLinear, 2=ForceNearest  */
         int      msaa_override;   /* 0=AppDefault, 1=Off(1x), 2=2x, 3=4x          */
@@ -424,11 +441,15 @@ typedef struct VrenRuntime {
 
     /* Optional client-array small-draw auto-batcher (default disabled) */
     bool                  batch_enabled;
+    bool                  batch_layout_valid;
     uint32_t              batch_idx_count;
     uint32_t              batch_vtx_count;
     uint32_t              batch_stride;
     GLuint                batch_prog;
     uint16_t              batch_attr_mask;
+    uint32_t              batch_ptr_gen;
+    uint32_t              batch_fmt_gen;
+    uintptr_t             batch_min_ptr;
     uint8_t               batch_attr_size[VREN_MAX_ATTRIBS];
     uint16_t              batch_attr_off[VREN_MAX_ATTRIBS];
     GLenum                batch_attr_type[VREN_MAX_ATTRIBS];
@@ -448,6 +469,12 @@ typedef struct VrenRuntime {
     bool                  shader_cache_dir_ready;
     uint32_t              shader_cache_hits;
     uint32_t              shader_cache_misses;
+
+    /* O(1) free-slot hints for GL object tables */
+    GLuint                 next_free_buf;
+    GLuint                 next_free_tex;
+    GLuint                 next_free_rbo;
+    GLuint                 next_free_fbo;
 
     /* Object tables */
     VrenBufferObj          buffers[VREN_MAX_BUFFERS];
@@ -526,9 +553,12 @@ void vrenFboInvalidateAll(void);
 void vrenFboNotifyTexChanged(GLuint tex_id, bool deleted);
 void vrenFboNotifyRboChanged(GLuint rbo_id, bool deleted);
 bool vrenFboEnsureReady(VrenFramebufferObj *fbo);
+SceGxmDepthStencilSurface *vrenFboAcquireAuxDs(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *out_ds);
 
 void  vrenOverlayInit(void);
 void  vrenOverlayShutdown(void);
+bool  vrenOverlayUpdate(void);
+void  vrenOverlayDraw(void);
 void  vrenOverlayRender(void);
 void  vrenOverlayGetThemeRgb(float *r, float *g, float *b);
 void  vrenOverlayOnDraw(GLenum mode, uint32_t idx_count, uint32_t tris);
@@ -555,6 +585,10 @@ bool  vrenWriteJpegRgba(const char *path, const uint8_t *rgba,
 
 void vrenSplashRun(void);
 
+static inline int vrenBgCpuAffinity(int fallback_mask) {
+    return vrenHasCore3() ? (int)VREN_CPU_MASK_CORE3 : fallback_mask;
+}
+
 void vrenStateReset(uint32_t fb_w, uint32_t fb_h);
 void vrenStateApplyToGxm(void);
 void vrenGxmInvalidateBindings(void);
@@ -564,6 +598,35 @@ SceGxmBlendInfo vrenStateBuildBlendInfo(void);
 static inline void vrenBatchFlushIfPending(void) {
     if (__builtin_expect(g_vren.batch_idx_count != 0u, 0)) {
         vrenFlushBatch();
+    }
+}
+
+/* Fast 64-byte NEON burst copy for uncached GPU / framebuffer transfers */
+static inline void vrenFastCopy(void *dst_p, const void *src_p, size_t bytes) {
+    uint8_t       *dst = (uint8_t *)dst_p;
+    const uint8_t *src = (const uint8_t *)src_p;
+    while (bytes >= 64u) {
+        __builtin_prefetch(src + 128, 0, 0);
+        uint8x16_t q0 = vld1q_u8(src +  0);
+        uint8x16_t q1 = vld1q_u8(src + 16);
+        uint8x16_t q2 = vld1q_u8(src + 32);
+        uint8x16_t q3 = vld1q_u8(src + 48);
+        vst1q_u8(dst +  0, q0);
+        vst1q_u8(dst + 16, q1);
+        vst1q_u8(dst + 32, q2);
+        vst1q_u8(dst + 48, q3);
+        src += 64;
+        dst += 64;
+        bytes -= 64u;
+    }
+    while (bytes >= 16u) {
+        vst1q_u8(dst, vld1q_u8(src));
+        src += 16;
+        dst += 16;
+        bytes -= 16u;
+    }
+    if (bytes > 0u) {
+        memcpy(dst, src, bytes);
     }
 }
 
