@@ -13,7 +13,10 @@ project(VitaRender C)
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu11 -fsigned-char -mcpu=cortex-a9 -mtune=cortex-a9 -Wall -Wextra")
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 
-option(VITARENDER_DEV_TOOLS "Enable Dev Tools tab in overlay (AI perf recorder, GPU overrides)" OFF)
+option(VITARENDER_DEV_TOOLS   "Enable Dev Tools tab in overlay (AI perf recorder, GPU overrides)" OFF)
+option(VITARENDER_ADDON_MEDIA "Build optional VitaRenderMedia addon (mixer, HW MP4 video, VLZ4)" OFF)
+option(VITARENDER_ADDON_DX    "Build optional VitaRenderDX addon (COM, DInput8, DSound8 3D, DShow, IO cache, Win32)" OFF)
+set(VITARENDER_PCRECOMP_DIR "" CACHE PATH "Path to pcrecomp (required when VITARENDER_ADDON_DX=ON)")
 
 # --- libVitaRender.a (independent SceGxm runtime, public domain / Unlicense) ---
 add_library(VitaRender STATIC
@@ -76,3 +79,53 @@ function(vren_enable_input_intercept target_name)
     -Wl,--wrap=sceTouchRead
   )
 endfunction()
+
+# --- Optional Addon: VitaRenderMedia (no pcrecomp/win32hle dependency) ---
+if(VITARENDER_ADDON_MEDIA OR VITARENDER_ADDON_DX)
+  add_library(VitaRenderMedia STATIC
+    addons/media/src/vren_mixer.c
+    addons/media/src/vren_video.c
+    addons/media/src/vren_vlz4.c
+  )
+  target_include_directories(VitaRenderMedia
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/addons/media/include
+  )
+  target_compile_options(VitaRenderMedia PRIVATE -O3 -mfpu=neon)
+  target_link_libraries(VitaRenderMedia PUBLIC
+    VitaRender
+    SceAudio_stub
+    SceVideodec_stub
+    SceAudiodec_stub
+    SceIofilemgr_stub
+    SceSysmodule_stub
+    m
+  )
+endif()
+
+# --- Optional Addon: VitaRenderDX (generic DirectX 8/9, DirectShow & Win32 HLE for pcrecomp ports) ---
+if(VITARENDER_ADDON_DX)
+  if(NOT EXISTS "${VITARENDER_PCRECOMP_DIR}/win32hle/win32hle.h")
+    message(FATAL_ERROR "VITARENDER_ADDON_DX=ON requires VITARENDER_PCRECOMP_DIR pointing to pcrecomp")
+  endif()
+  add_library(VitaRenderDX STATIC
+    addons/dx/src/vren_dx_com.c
+    addons/dx/src/vren_dx_dinput8.c
+    addons/dx/src/vren_dx_dsound8.c
+    addons/dx/src/vren_dx_dshow.c
+    addons/dx/src/vren_dx_iocache.c
+    addons/dx/src/vren_dx_win32.c
+  )
+  target_include_directories(VitaRenderDX
+    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/addons/dx/include
+    PRIVATE ${VITARENDER_PCRECOMP_DIR}/recomp32 ${VITARENDER_PCRECOMP_DIR}/win32hle
+  )
+  target_compile_options(VitaRenderDX PRIVATE -O3 -mfpu=neon -fno-strict-aliasing -fwrapv)
+  target_link_libraries(VitaRenderDX PUBLIC
+    VitaRender
+    VitaRenderMedia
+    SceCtrl_stub
+    SceTouch_stub
+    SceIofilemgr_stub
+    m
+  )
+endif()

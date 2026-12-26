@@ -34,7 +34,11 @@ VitaRender is a **focused OpenGL ES 2.0 + Cg subset** built around the specific 
 - **Runtime Cg Compiler (`src/vren_shader.c`):** Direct wrapper over Sony's `SceShaccCg_stub` (`ur0:data/libshacccg.suprx`), precompiled `.gxp` loader (`glShaderBinary`), `SceGxmShaderPatcher` integration, dynamic uniform array & sampler reflection, and built-in fullscreen clear pipeline.
 - **Textures & Hardware Compression (`src/vren_texture.c`):** Linear, strided, and Morton-swizzled textures (`RGBA8`, `RGB8`, `RGB565`, `RGBA4444`, `RGBA5551`, `L8`, `A8`), hardware S3TC `DXT1`/`DXT3`/`DXT5` block-swizzled textures (`glCompressedTexImage2D` → `UBC1`/`UBC2`/`UBC3`, POT & NPOT), filtering overrides, and automatic VRAM → RAM spillover.
 - **Framebuffers & Renderbuffers (`src/vren_fbo.c`):** Offscreen `SceGxmRenderTarget` color attachments and tiled `S8D24` depth/stencil renderbuffers (`glFramebufferTexture2D`, `glFramebufferRenderbuffer`, `glCheckFramebufferStatus`, `glReadPixels`).
-- **Fast GLES2 Draw Core (`src/vren_state.c`):** VBOs/IBOs, zero-copy external GPU buffers (`vrenBufferDataExternal`), interleaved vertex stream coalescing, NEON-accelerated uniform buffer uploads, zero-copy sequential index buffer for `glDrawArrays`, MRU cached `SceGxmVertexProgram` / `SceGxmFragmentProgram` variants, and FBO-aware Y-orientation & culling.
+- **Fast GLES2 Draw Core (`src/vren_state.c`):** VBOs/IBOs, zero-copy external GPU buffers (`vrenBufferDataExternal`), interleaved vertex stream coalescing, NEON-accelerated uniform buffer uploads, zero-copy sequential index buffer for `glDrawArrays`, MRU cached `SceGxmVertexProgram` / `SceGxmFragmentProgram` variants, optional client-array auto-batcher, and FBO-aware Y-orientation & culling.
+- **Automatic Core 3 Offloading (`vrenHasCore3()`):** Automatically detects the 4th Cortex-A9 core (when `CapUnlocker` is installed) and offloads background threads (JPEG screenshots, live support log, splash audio, and optional media threads) off Cores 0–2.
+- **Optional Addons (`addons/`, `OFF` by default):**
+  - `VitaRenderMedia` (`VITARENDER_ADDON_MEDIA=ON`): 48 kHz stereo `SceAudio` mixer, hardware H.264/AAC `.mp4` player (`SceAvcdec`/`SceAudiodec`), and seekable `.vlz4` container + `mods/` overlay.
+  - `VitaRenderDX` (`VITARENDER_ADDON_DX=ON`): Reusable DirectX 8/9 COM vtable builder, DirectInput 8, DirectSound 8 3D, DirectShow/VMR-9, RAM LRU I/O cache + single-file VLZ4, and Win32 HLE helpers for `pcrecomp` ports (see [addons/README.md](addons/README.md)).
 
 ### Built-In Overlay, In-Game Menu & Branding
 - **Universal In-Game Menu (`L + R + SELECT`):** Clean 4-tab overlay (`Cheats`, `Performance`, `Game Options`, `Dev Tools`) with automatic input blocking via `vren_enable_input_intercept()` (`-Wl,--wrap=sceCtrl*/sceTouch*`) so menu navigation never leaks into the game.
@@ -55,10 +59,11 @@ VitaRender is a **focused OpenGL ES 2.0 + Cg subset** built around the specific 
 
 ```text
 VitaRender/
-├── CMakeLists.txt              # Static libraries (VitaRender, VitaRenderInputWrap)
+├── CMakeLists.txt              # Static libraries (VitaRender, VitaRenderInputWrap, optional addons)
 ├── LICENSE                     # The Unlicense (Public Domain)
 ├── README.md                   # This documentation
 ├── vitarender.png              # Repository header logo banner
+├── addons/                     # Optional VitaRenderMedia & VitaRenderDX libraries (OFF by default)
 ├── include/
 │   ├── vitarender.h            # Core public C API (init, memory, MSAA, themes, menu registration)
 │   └── vren_gl.h               # OpenGL ES 2.0 / GL compatibility API
@@ -252,6 +257,14 @@ Planned improvements to broaden engine and game-port compatibility:
 ## Contributions
 
 Bug reports, pull requests, and real PS Vita hardware test feedback are always welcome.
+
+---
+
+## Credits & Optional Plugins
+
+- **[CapUnlocker](https://github.com/GrapheneCt/CapUnlocker)** by GrapheneCt — optional kernel plugin that unlocks the 4th Cortex-A9 core (automatically detected by `vrenHasCore3()` to offload background threads).
+- **[VitaSDK](https://vitasdk.org/)** — PlayStation Vita open-source toolchain and system stubs.
+- **[Inter](https://rsms.me/inter/)** — UI/splash font (SIL OFL 1.1).
 
 ---
 
