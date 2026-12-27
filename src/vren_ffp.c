@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -11,11 +12,19 @@
  * via VitaRender's persistent disk .gxp cache) and deduplicates uniform uploads.
  */
 
-#define FFP_MAX_MV_DEPTH   16
-#define FFP_MAX_PROJ_DEPTH  4
-#define FFP_MAX_TEX_DEPTH   4
-#define FFP_MAX_TEX_UNITS   2
-#define FFP_MAX_PROGS     128
+#define FFP_MAX_MV_DEPTH     16
+#define FFP_MAX_PROJ_DEPTH    4
+#define FFP_MAX_TEX_DEPTH     4
+#define FFP_MAX_TEX_UNITS     2
+#define FFP_MAX_PROGS       128
+#define FFP_BATCH_MAX_VERTS 6144u
+#define FFP_BATCH_TMP_VERTS 1024u
+
+typedef struct FfpBatchVtx {
+    float    x, y, z;
+    uint32_t rgba;
+    float    u, v;
+} FfpBatchVtx;
 
 /* Variant bitmask (all fragment decisions specialized at compile time -> 0 dynamic branches) */
 #define FFP_K_VCOL          (1u << 0)
@@ -65,9 +74,11 @@ typedef struct FfpProgEntry {
     uint32_t mvp_gen;
     uint32_t mv_gen;
     uint32_t tex0_gen;
+    bool     mvp_valid;
     bool     col_valid;
     bool     atest_valid;
     bool     fog_valid;
+    float    last_mvp[16];
     float    last_col[4];
     float    last_alpha_ref;
     float    last_fog_col[4];
@@ -87,10 +98,18 @@ static struct {
 
     float    mvp[16];
     bool     mvp_dirty;
+    bool     mvp_override;
     uint32_t mvp_gen;
     uint32_t mv_gen;
     uint32_t tex0_gen;
     bool     tex0_is_ident;
+
+    /* Optional CPU-baked MV sprite/quad batcher */
+    bool         batch_enabled;
+    bool         batch_has_tex0;
+    uint32_t     batch_n;
+    FfpBatchVtx *batch_verts;
+    FfpBatchVtx *batch_tmp;
 
     float    const_col[4];
     bool     tex_en[FFP_MAX_TEX_UNITS];
@@ -149,12 +168,20 @@ static FfpStack *activeStack(void) {
 static void markActiveMatrixDirty(void) {
     if (g_ffp.matrix_mode == GL_TEXTURE) {
         if (g_vren.st.active_tex_unit == 0u) {
+            vrenFfpFlushBatch();
             g_ffp.tex0_gen++;
             g_ffp.tex0_is_ident = matIsIdentity(g_ffp.tex[0].m[g_ffp.tex[0].depth]);
         }
+    } else if (g_ffp.matrix_mode == GL_PROJECTION) {
+        vrenFfpFlushBatch();
+        g_ffp.mvp_override = false;
+        g_ffp.mvp_dirty    = true;
+        g_ffp.mvp_gen++;
     } else {
-        if (g_ffp.matrix_mode == GL_MODELVIEW) g_ffp.mv_gen++;
-        g_ffp.mvp_dirty = true;
+        /* MODELVIEW changes are baked per-vertex when FFP batching is active */
+        g_ffp.mv_gen++;
+        g_ffp.mvp_override = false;
+        g_ffp.mvp_dirty    = true;
         g_ffp.mvp_gen++;
     }
 }
@@ -165,17 +192,28 @@ static void ensureFfpInit(void) {
 
 void vrenFfpReset(void) {
     FfpProgEntry saved_progs[FFP_MAX_PROGS];
+    FfpBatchVtx *saved_verts = g_ffp.batch_verts;
+    FfpBatchVtx *saved_tmp   = g_ffp.batch_tmp;
+    bool         saved_ben   = g_ffp.batch_enabled;
     bool keep_progs = g_ffp.inited;
     if (keep_progs) {
+        vrenFfpFlushBatch();
         memcpy(saved_progs, g_ffp.progs, sizeof(saved_progs));
     }
     memset(&g_ffp, 0, sizeof(g_ffp));
+    g_ffp.batch_verts   = saved_verts;
+    g_ffp.batch_tmp     = saved_tmp;
+    g_ffp.batch_enabled = saved_ben;
+    if (saved_ben) {
+        g_vren.ffp_flush_fn = vrenFfpFlushBatch;
+    }
     if (keep_progs) {
         memcpy(g_ffp.progs, saved_progs, sizeof(saved_progs));
         for (int i = 0; i < FFP_MAX_PROGS; ++i) {
             g_ffp.progs[i].mvp_gen     = 0u;
             g_ffp.progs[i].mv_gen      = 0u;
             g_ffp.progs[i].tex0_gen    = 0u;
+            g_ffp.progs[i].mvp_valid   = false;
             g_ffp.progs[i].col_valid   = false;
             g_ffp.progs[i].atest_valid = false;
             g_ffp.progs[i].fog_valid   = false;
@@ -219,11 +257,19 @@ void vrenFfpReset(void) {
 }
 
 void vrenFfpInvalidateState(void) {
+    vrenFfpFlushBatch();
     g_ffp.bound_prog      = 0u;
     g_ffp.bound_attr_mask = 0xFFu;
 }
 
 void vrenFfpShutdown(void) {
+    if (g_vren.initialized) {
+        vrenFfpFlushBatch();
+    }
+    g_vren.ffp_batch_pending = false;
+    g_vren.ffp_flush_fn      = NULL;
+    free(g_ffp.batch_verts);
+    free(g_ffp.batch_tmp);
     for (int i = 0; i < FFP_MAX_PROGS; ++i) {
         if (g_ffp.progs[i].used && g_ffp.progs[i].prog != 0u) {
             glDeleteProgram(g_ffp.progs[i].prog);
@@ -354,12 +400,14 @@ void vrenFfpSetProjectionAdjust(const GLfloat *m16) {
     ensureFfpInit();
     if (m16) {
         if (!g_ffp.has_proj_adj || memcmp(g_ffp.proj_adj, m16, sizeof(k_ident)) != 0) {
+            vrenFfpFlushBatch();
             memcpy(g_ffp.proj_adj, m16, sizeof(k_ident));
             g_ffp.has_proj_adj = true;
             g_ffp.mvp_dirty    = true;
             g_ffp.mvp_gen++;
         }
     } else if (g_ffp.has_proj_adj) {
+        vrenFfpFlushBatch();
         g_ffp.has_proj_adj = false;
         g_ffp.mvp_dirty    = true;
         g_ffp.mvp_gen++;
@@ -369,6 +417,8 @@ void vrenFfpSetProjectionAdjust(const GLfloat *m16) {
 void vrenFfpSetMvpMatrix(const GLfloat mvp16[16]) {
     if (!mvp16) return;
     ensureFfpInit();
+    vrenFfpFlushBatch();
+    g_ffp.mvp_override = true;
     if (g_ffp.mvp_dirty || memcmp(g_ffp.mvp, mvp16, sizeof(k_ident)) != 0) {
         memcpy(g_ffp.mvp, mvp16, sizeof(k_ident));
         g_ffp.mvp_dirty = false;
@@ -376,15 +426,40 @@ void vrenFfpSetMvpMatrix(const GLfloat mvp16[16]) {
     }
 }
 
+void vrenFfpSetProjMatrix(const GLfloat proj16[16]) {
+    if (!proj16) return;
+    ensureFfpInit();
+    float *dst = g_ffp.proj.m[g_ffp.proj.depth];
+    if (g_ffp.mvp_override || memcmp(dst, proj16, sizeof(k_ident)) != 0) {
+        vrenFfpFlushBatch();
+        memcpy(dst, proj16, sizeof(k_ident));
+        g_ffp.mvp_override = false;
+        g_ffp.mvp_dirty    = true;
+        g_ffp.mvp_gen++;
+    }
+}
+
+void vrenFfpSetModelViewMatrix(const GLfloat mv16[16]) {
+    if (!mv16) return;
+    ensureFfpInit();
+    memcpy(g_ffp.mv.m[g_ffp.mv.depth], mv16, sizeof(k_ident));
+    g_ffp.mv_gen++;
+    g_ffp.mvp_override = false;
+    g_ffp.mvp_dirty    = true;
+    g_ffp.mvp_gen++;
+}
+
 void vrenFfpSetTexMatrix0(const GLfloat *tex16) {
     ensureFfpInit();
     if (!tex16 || matIsIdentity(tex16)) {
         if (!g_ffp.tex0_is_ident) {
+            vrenFfpFlushBatch();
             memcpy(g_ffp.tex[0].m[g_ffp.tex[0].depth], k_ident, sizeof(k_ident));
             g_ffp.tex0_is_ident = true;
             g_ffp.tex0_gen++;
         }
     } else if (g_ffp.tex0_is_ident || memcmp(g_ffp.tex[0].m[g_ffp.tex[0].depth], tex16, sizeof(k_ident)) != 0) {
+        vrenFfpFlushBatch();
         memcpy(g_ffp.tex[0].m[g_ffp.tex[0].depth], tex16, sizeof(k_ident));
         g_ffp.tex0_is_ident = false;
         g_ffp.tex0_gen++;
@@ -419,34 +494,50 @@ void vrenFfpClientActiveTexture(GLenum texture) {
 
 void vrenFfpTexEnvMode(int unit, GLenum mode) {
     ensureFfpInit();
-    if (unit >= 0 && unit < FFP_MAX_TEX_UNITS) g_ffp.tex_env[unit] = mode;
+    if (unit >= 0 && unit < FFP_MAX_TEX_UNITS && g_ffp.tex_env[unit] != mode) {
+        vrenFfpFlushBatch();
+        g_ffp.tex_env[unit] = mode;
+    }
 }
 
 void vrenFfpTexEnvColor(int unit, const GLfloat rgba[4]) {
     ensureFfpInit();
-    if (rgba && unit >= 0 && unit < FFP_MAX_TEX_UNITS) {
+    if (rgba && unit >= 0 && unit < FFP_MAX_TEX_UNITS &&
+        memcmp(g_ffp.tex_env_col[unit], rgba, sizeof(float) * 4u) != 0) {
+        vrenFfpFlushBatch();
         memcpy(g_ffp.tex_env_col[unit], rgba, sizeof(float) * 4u);
     }
 }
 
 void vrenFfpSetAlphaTest(bool enable) {
     ensureFfpInit();
-    g_ffp.atest_en = enable;
+    if (g_ffp.atest_en != enable) {
+        vrenFfpFlushBatch();
+        g_ffp.atest_en = enable;
+    }
 }
 
 void vrenFfpAlphaFunc(GLenum func, GLclampf ref) {
     ensureFfpInit();
-    g_ffp.atest_func = func;
-    g_ffp.atest_ref  = (ref < 0.0f) ? 0.0f : (ref > 1.0f ? 1.0f : ref);
+    float clamped = (ref < 0.0f) ? 0.0f : (ref > 1.0f ? 1.0f : ref);
+    if (g_ffp.atest_func != func || g_ffp.atest_ref != clamped) {
+        vrenFfpFlushBatch();
+        g_ffp.atest_func = func;
+        g_ffp.atest_ref  = clamped;
+    }
 }
 
 void vrenFfpSetFog(bool enable) {
     ensureFfpInit();
-    g_ffp.fog_en = enable;
+    if (g_ffp.fog_en != enable) {
+        vrenFfpFlushBatch();
+        g_ffp.fog_en = enable;
+    }
 }
 
 void vrenFfpFogf(GLenum pname, GLfloat param) {
     ensureFfpInit();
+    vrenFfpFlushBatch();
     switch (pname) {
         case GL_FOG_MODE:    g_ffp.fog_mode    = (GLenum)(int)param; break;
         case GL_FOG_DENSITY: g_ffp.fog_density = (param < 0.0f) ? 0.0f : param; break;
@@ -460,7 +551,10 @@ void vrenFfpFogfv(GLenum pname, const GLfloat *params) {
     if (!params) return;
     ensureFfpInit();
     if (pname == GL_FOG_COLOR) {
-        memcpy(g_ffp.fog_col, params, sizeof(float) * 4u);
+        if (memcmp(g_ffp.fog_col, params, sizeof(float) * 4u) != 0) {
+            vrenFfpFlushBatch();
+            memcpy(g_ffp.fog_col, params, sizeof(float) * 4u);
+        }
     } else {
         vrenFfpFogf(pname, params[0]);
     }
@@ -795,9 +889,11 @@ bool vrenFfpPrepareBind(bool has_col, bool has_tex0, bool has_tex1,
         g_ffp.bound_prog = ep->prog;
     }
 
-    if (ep->u_mvp >= 0 && ep->mvp_gen != g_ffp.mvp_gen) {
+    if (ep->u_mvp >= 0 && (!ep->mvp_valid || memcmp(ep->last_mvp, g_ffp.mvp, sizeof(ep->last_mvp)) != 0)) {
         glUniformMatrix4fv(ep->u_mvp, 1, GL_FALSE, g_ffp.mvp);
-        ep->mvp_gen = g_ffp.mvp_gen;
+        memcpy(ep->last_mvp, g_ffp.mvp, sizeof(ep->last_mvp));
+        ep->mvp_valid = true;
+        ep->mvp_gen   = g_ffp.mvp_gen;
     }
     if (ep->u_mv >= 0 && ep->mv_gen != g_ffp.mv_gen) {
         glUniformMatrix4fv(ep->u_mv, 1, GL_FALSE, g_ffp.mv.m[g_ffp.mv.depth]);
@@ -849,6 +945,229 @@ bool vrenFfpPrepareBind(bool has_col, bool has_tex0, bool has_tex1,
     return true;
 }
 
+/* --- Optional CPU-Baked MV Sprite/Quad Batcher --- */
+
+static inline uint8_t ffpFloatToU8(float v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 1.0f) return 255u;
+    return (uint8_t)(v * 255.0f + 0.5f);
+}
+
+void vrenFfpSetBatching(bool enable) {
+    ensureFfpInit();
+    if (!enable) {
+        vrenFfpFlushBatch();
+        g_ffp.batch_enabled = false;
+        return;
+    }
+    if (!g_ffp.batch_verts) {
+        g_ffp.batch_verts = (FfpBatchVtx *)malloc(FFP_BATCH_MAX_VERTS * sizeof(FfpBatchVtx));
+        g_ffp.batch_tmp   = (FfpBatchVtx *)malloc(FFP_BATCH_TMP_VERTS * sizeof(FfpBatchVtx));
+        if (!g_ffp.batch_verts || !g_ffp.batch_tmp) {
+            free(g_ffp.batch_verts);
+            free(g_ffp.batch_tmp);
+            g_ffp.batch_verts = NULL;
+            g_ffp.batch_tmp   = NULL;
+            return;
+        }
+    }
+    g_vren.ffp_flush_fn = vrenFfpFlushBatch;
+    g_ffp.batch_enabled = true;
+}
+
+bool vrenFfpGetBatching(void) {
+    return g_ffp.batch_enabled;
+}
+
+void vrenFfpFlushBatch(void) {
+    if (g_ffp.batch_n == 0u) return;
+
+    uint32_t n        = g_ffp.batch_n;
+    bool     has_tex0 = g_ffp.batch_has_tex0;
+    g_ffp.batch_n            = 0u;
+    g_vren.ffp_batch_pending = false;
+
+    /* MV is already baked into batch_verts[].xyz, so upload only effective PROJ */
+    const float *proj = g_ffp.proj.m[g_ffp.proj.depth];
+    if (g_ffp.has_proj_adj) {
+        matMul4(g_ffp.mvp, g_ffp.proj_adj, proj);
+    } else {
+        memcpy(g_ffp.mvp, proj, sizeof(k_ident));
+    }
+    g_ffp.mvp_dirty = false;
+
+    if (!vrenFfpPrepareBind(true, has_tex0, false, false, NULL)) {
+        g_ffp.mvp_dirty = true;
+        return;
+    }
+
+    GLuint prev_vbo = g_vren.st.bound_vbo;
+    if (prev_vbo != 0u) glBindBuffer(GL_ARRAY_BUFFER, 0u);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(FfpBatchVtx), &g_ffp.batch_verts[0].x);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, (GLsizei)sizeof(FfpBatchVtx), &g_ffp.batch_verts[0].rgba);
+    if (has_tex0) {
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, (GLsizei)sizeof(FfpBatchVtx), &g_ffp.batch_verts[0].u);
+    }
+
+    bool saved_gl_batch  = g_vren.batch_enabled;
+    g_vren.batch_enabled = false;
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)n);
+    g_vren.batch_enabled = saved_gl_batch;
+
+    if (prev_vbo != 0u) glBindBuffer(GL_ARRAY_BUFFER, prev_vbo);
+    g_ffp.mvp_dirty = true;
+}
+
+static bool ffpTryBatchDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    if (!g_ffp.batch_enabled || !g_ffp.batch_verts || !g_ffp.batch_tmp) return false;
+    if (g_ffp.mvp_override || g_ffp.fog_en) return false;
+    if (g_ffp.tex_en[1] && g_ffp.arr_uv[1].enabled) return false;
+    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) return false;
+    if (count < 3 || (uint32_t)count > FFP_BATCH_TMP_VERTS) return false;
+
+    const FfpArray *ap = &g_ffp.arr_pos;
+    if (ap->vbo != 0u || !ap->ptr ||
+        (ap->size != 2 && ap->size != 3) ||
+        (ap->type != GL_FLOAT && ap->type != GL_SHORT)) {
+        return false;
+    }
+
+    bool has_col = g_ffp.arr_col.enabled;
+    const FfpArray *ac = &g_ffp.arr_col;
+    if (has_col && (ac->vbo != 0u || !ac->ptr || ac->size != 4 ||
+                    (ac->type != GL_UNSIGNED_BYTE && ac->type != GL_FLOAT))) {
+        return false;
+    }
+
+    bool has_tex0 = g_ffp.tex_en[0] && g_ffp.arr_uv[0].enabled;
+    const FfpArray *at = &g_ffp.arr_uv[0];
+    if (has_tex0 && (at->vbo != 0u || !at->ptr || at->size != 2 ||
+                     (at->type != GL_FLOAT && at->type != GL_SHORT))) {
+        return false;
+    }
+
+    /* Require a non-projective 2D/3D affine ModelView matrix */
+    const float *m = g_ffp.mv.m[g_ffp.mv.depth];
+    if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f || m[15] != 1.0f) return false;
+
+    uint32_t ntris = (mode == GL_TRIANGLES) ? ((uint32_t)count / 3u) : ((uint32_t)count - 2u);
+    uint32_t need  = ntris * 3u;
+    if (need == 0u || need > FFP_BATCH_MAX_VERTS) return false;
+
+    if (g_ffp.batch_n > 0u &&
+        (g_ffp.batch_has_tex0 != has_tex0 || g_ffp.batch_n + need > FFP_BATCH_MAX_VERTS)) {
+        vrenFfpFlushBatch();
+    }
+    if (g_ffp.batch_n == 0u) {
+        g_ffp.batch_has_tex0 = has_tex0;
+    }
+
+    bool is_ident = (m[0] == 1.0f && m[5] == 1.0f && m[10] == 1.0f &&
+                     m[1] == 0.0f && m[2] == 0.0f && m[4] == 0.0f && m[6] == 0.0f &&
+                     m[8] == 0.0f && m[9] == 0.0f && m[12] == 0.0f && m[13] == 0.0f && m[14] == 0.0f);
+
+    const uint8_t *vp     = (const uint8_t *)ap->ptr;
+    int            vsz    = ap->size;
+    bool           v_is_f = (ap->type == GL_FLOAT);
+    size_t         vs     = ap->stride ? (size_t)ap->stride : (size_t)vsz * (v_is_f ? 4u : 2u);
+
+    const uint8_t *cp     = has_col ? (const uint8_t *)ac->ptr : NULL;
+    bool           c_is_f = has_col && (ac->type == GL_FLOAT);
+    size_t         cs     = ac->stride ? (size_t)ac->stride : (c_is_f ? 16u : 4u);
+    uint32_t       const_rgba = (uint32_t)ffpFloatToU8(g_ffp.const_col[0])
+                              | ((uint32_t)ffpFloatToU8(g_ffp.const_col[1]) << 8)
+                              | ((uint32_t)ffpFloatToU8(g_ffp.const_col[2]) << 16)
+                              | ((uint32_t)ffpFloatToU8(g_ffp.const_col[3]) << 24);
+
+    const uint8_t *tp     = has_tex0 ? (const uint8_t *)at->ptr : NULL;
+    bool           t_is_f = has_tex0 && (at->type == GL_FLOAT);
+    size_t         ts     = at->stride ? (size_t)at->stride : (t_is_f ? 8u : 4u);
+
+    FfpBatchVtx *tmp = g_ffp.batch_tmp;
+    for (int i = 0; i < count; ++i) {
+        size_t idx = (size_t)(first + i);
+        float x, y, z = 0.0f;
+        const uint8_t *vsrc = vp + idx * vs;
+        if (v_is_f) {
+            memcpy(&x, vsrc, 4u);
+            memcpy(&y, vsrc + 4, 4u);
+            if (vsz == 3) memcpy(&z, vsrc + 8, 4u);
+        } else {
+            int16_t s[3] = { 0, 0, 0 };
+            memcpy(s, vsrc, (size_t)vsz * 2u);
+            x = (float)s[0];
+            y = (float)s[1];
+            z = (float)s[2];
+        }
+        if (is_ident) {
+            tmp[i].x = x;
+            tmp[i].y = y;
+            tmp[i].z = z;
+        } else if (vsz == 2) {
+            tmp[i].x = m[0] * x + m[4] * y + m[12];
+            tmp[i].y = m[1] * x + m[5] * y + m[13];
+            tmp[i].z = m[2] * x + m[6] * y + m[14];
+        } else {
+            tmp[i].x = m[0] * x + m[4] * y + m[8] * z + m[12];
+            tmp[i].y = m[1] * x + m[5] * y + m[9] * z + m[13];
+            tmp[i].z = m[2] * x + m[6] * y + m[10] * z + m[14];
+        }
+
+        if (!cp) {
+            tmp[i].rgba = const_rgba;
+        } else if (!c_is_f) {
+            memcpy(&tmp[i].rgba, cp + idx * cs, 4u);
+        } else {
+            float cf[4];
+            memcpy(cf, cp + idx * cs, 16u);
+            tmp[i].rgba = (uint32_t)ffpFloatToU8(cf[0])
+                        | ((uint32_t)ffpFloatToU8(cf[1]) << 8)
+                        | ((uint32_t)ffpFloatToU8(cf[2]) << 16)
+                        | ((uint32_t)ffpFloatToU8(cf[3]) << 24);
+        }
+
+        if (!tp) {
+            tmp[i].u = 0.0f;
+            tmp[i].v = 0.0f;
+        } else if (t_is_f) {
+            memcpy(&tmp[i].u, tp + idx * ts, 4u);
+            memcpy(&tmp[i].v, tp + idx * ts + 4, 4u);
+        } else {
+            int16_t st[2];
+            memcpy(st, tp + idx * ts, 4u);
+            tmp[i].u = (float)st[0];
+            tmp[i].v = (float)st[1];
+        }
+    }
+
+    FfpBatchVtx *dst = &g_ffp.batch_verts[g_ffp.batch_n];
+    if (mode == GL_TRIANGLES) {
+        memcpy(dst, tmp, (size_t)need * sizeof(FfpBatchVtx));
+    } else if (mode == GL_TRIANGLE_STRIP) {
+        for (uint32_t i = 0u; i < ntris; ++i) {
+            if (i & 1u) {
+                *dst++ = tmp[i + 1u];
+                *dst++ = tmp[i];
+                *dst++ = tmp[i + 2u];
+            } else {
+                *dst++ = tmp[i];
+                *dst++ = tmp[i + 1u];
+                *dst++ = tmp[i + 2u];
+            }
+        }
+    } else { /* GL_TRIANGLE_FAN */
+        for (uint32_t i = 0u; i < ntris; ++i) {
+            *dst++ = tmp[0];
+            *dst++ = tmp[i + 1u];
+            *dst++ = tmp[i + 2u];
+        }
+    }
+
+    g_ffp.batch_n           += need;
+    g_vren.ffp_batch_pending = true;
+    return true;
+}
+
 static void bindFfpArray(GLuint slot, const FfpArray *a, GLboolean norm) {
     GLuint prev_vbo = g_vren.st.bound_vbo;
     if (prev_vbo != a->vbo) glBindBuffer(GL_ARRAY_BUFFER, a->vbo);
@@ -859,6 +1178,9 @@ static void bindFfpArray(GLuint slot, const FfpArray *a, GLboolean norm) {
 void vrenFfpDrawArrays(GLenum mode, GLint first, GLsizei count) {
     ensureFfpInit();
     if (!g_ffp.arr_pos.enabled || count <= 0) return;
+
+    if (g_ffp.batch_enabled && ffpTryBatchDrawArrays(mode, first, count)) return;
+    vrenFfpFlushBatch();
 
     bool has_col  = g_ffp.arr_col.enabled;
     bool has_tex0 = g_ffp.tex_en[0] && g_ffp.arr_uv[0].enabled;
@@ -876,6 +1198,7 @@ void vrenFfpDrawArrays(GLenum mode, GLint first, GLsizei count) {
 void vrenFfpDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
     ensureFfpInit();
     if (!g_ffp.arr_pos.enabled || count <= 0) return;
+    vrenFfpFlushBatch();
 
     bool has_col  = g_ffp.arr_col.enabled;
     bool has_tex0 = g_ffp.tex_en[0] && g_ffp.arr_uv[0].enabled;
@@ -896,6 +1219,7 @@ void vrenFfpDrawArraysVertexFog(GLenum mode, GLint first, GLsizei count,
 {
     ensureFfpInit();
     if (!g_ffp.arr_pos.enabled || count <= 0 || !fog_ptr || !fog_rgb) return;
+    vrenFfpFlushBatch();
 
     bool has_col  = g_ffp.arr_col.enabled;
     bool has_tex0 = g_ffp.tex_en[0] && g_ffp.arr_uv[0].enabled;

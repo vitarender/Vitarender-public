@@ -441,6 +441,9 @@ typedef struct VrenRuntime {
 
     /* Optional client-array small-draw auto-batcher (default disabled) */
     bool                  batch_enabled;
+    bool                  alpha_tex_rgb_one;
+    void                (*ffp_flush_fn)(void);
+    bool                  ffp_batch_pending;
     bool                  batch_layout_valid;
     uint32_t              batch_idx_count;
     uint32_t              batch_vtx_count;
@@ -596,6 +599,9 @@ void vrenBatchShutdown(void);
 SceGxmBlendInfo vrenStateBuildBlendInfo(void);
 
 static inline void vrenBatchFlushIfPending(void) {
+    if (__builtin_expect(g_vren.ffp_batch_pending, 0)) {
+        if (g_vren.ffp_flush_fn) g_vren.ffp_flush_fn();
+    }
     if (__builtin_expect(g_vren.batch_idx_count != 0u, 0)) {
         vrenFlushBatch();
     }

@@ -392,7 +392,9 @@ static bool resolveGlTexFormat(GLenum format, GLenum type,
                 *out_rgb24_to_rgba32 = true;
                 return true;
             case GL_ALPHA:
-                *out_gxm = SCE_GXM_TEXTURE_FORMAT_U8_R000;
+                *out_gxm = g_vren.alpha_tex_rgb_one
+                         ? SCE_GXM_TEXTURE_FORMAT_U8_R111
+                         : SCE_GXM_TEXTURE_FORMAT_U8_R000;
                 *out_bpp = 1u;
                 return true;
             case GL_LUMINANCE:

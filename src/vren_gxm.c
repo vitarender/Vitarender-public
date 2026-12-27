@@ -701,6 +701,7 @@ bool vrenInit(const VrenConfig *user_cfg) {
     else          vrenDefaultConfig(&cfg);
     g_vren.cfg = cfg;
     g_vren.batch_enabled = cfg.enable_auto_batch;
+    g_vren.alpha_tex_rgb_one = cfg.es1_alpha_textures;
     (void)vrenHasCore3();
 
     /* Resolve app title ID early so persistent disk .gxp shader cache uses <TITLEID> immediately */
@@ -895,6 +896,10 @@ void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
 
 void vrenSwapBuffers(bool wait_vblank) {
     vrenSwapBuffersEx(wait_vblank, false);
+}
+
+void vrenSetEs1AlphaTextures(bool enable) {
+    g_vren.alpha_tex_rgb_one = enable;
 }
 
 void vrenFinish(void) {

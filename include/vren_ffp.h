@@ -116,7 +116,16 @@ void vrenFfpSetProjectionAdjust(const GLfloat *m16);
 /* Direct precomputed matrix upload (for ES1 wrappers that keep their own matrix stacks
  * for glGet* / CPU skinning; skips internal proj*mv multiplication). */
 void vrenFfpSetMvpMatrix(const GLfloat mvp16[16]);
+void vrenFfpSetProjMatrix(const GLfloat proj16[16]);
+void vrenFfpSetModelViewMatrix(const GLfloat mv16[16]);
 void vrenFfpSetTexMatrix0(const GLfloat *tex16); /* NULL = identity */
+
+/* Optional CPU-baked ModelView sprite/quad batcher (default disabled).
+ * Coalesces consecutive client-array triangle/strip/fan draws across affine
+ * ModelView matrix and constant glColor changes into a single draw call. */
+void vrenFfpSetBatching(bool enable);
+bool vrenFfpGetBatching(void);
+void vrenFfpFlushBatch(void);
 
 /* Fixed-function material/color, texturing, alpha test & fog state */
 void vrenFfpColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a);

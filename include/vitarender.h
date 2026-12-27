@@ -76,6 +76,7 @@ typedef struct VrenConfig {
     bool fbo_msaa;                    /* Apply active MSAA mode to 3D scene FBOs (true)   */
     bool enable_auto_batch;           /* Coalesce consecutive client glDrawArrays (false) */
     bool fbo_tiled;                   /* Use TILED layout for FBO color targets (true)    */
+    bool es1_alpha_textures;          /* Map GL_ALPHA to U8_R111 (1,1,1,A) for ES 1.1     */
 } VrenConfig;
 
 /* Pool usage telemetry */
@@ -146,6 +147,10 @@ void vrenRebindStream0Vbo(uint32_t vbo);
  * (triangles / strips / fans sharing identical GL state & interleaved layout). */
 void vrenSetAutoBatching(bool enable);
 void vrenFlushBatch(void);
+
+/* Toggle hardware U8_R111 (1,1,1,A) swizzle for GL_ALPHA textures (ES 1.1 GL_MODULATE).
+ * Default false uses standard ES 2.0 U8_R000 (0,0,0,A). Affects subsequent glTexImage2D. */
+void vrenSetEs1AlphaTextures(bool enable);
 
 /* Memory inspection */
 uint32_t vrenMemTotal(VrenMemPool pool);

@@ -1652,6 +1652,8 @@ void vrenSetAutoBatching(bool enable) {
 }
 
 void vrenBatchShutdown(void) {
+    g_vren.ffp_batch_pending  = false;
+    g_vren.ffp_flush_fn       = NULL;
     g_vren.batch_layout_valid = false;
     g_vren.batch_idx_count    = 0u;
     g_vren.batch_vtx_count    = 0u;
@@ -1664,6 +1666,9 @@ void vrenBatchShutdown(void) {
 }
 
 void vrenFlushBatch(void) {
+    if (__builtin_expect(g_vren.ffp_batch_pending, 0)) {
+        if (g_vren.ffp_flush_fn) g_vren.ffp_flush_fn();
+    }
     uint32_t nidx = g_vren.batch_idx_count;
     if (nidx == 0u) return;
 
@@ -2029,6 +2034,9 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     }
     if (count == 0) return;
 
+    if (__builtin_expect(g_vren.ffp_batch_pending, 0)) {
+        if (g_vren.ffp_flush_fn) g_vren.ffp_flush_fn();
+    }
     if (tryBatchDrawArrays(mode, first, count)) return;
     vrenBatchFlushIfPending();
 
