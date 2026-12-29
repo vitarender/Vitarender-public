@@ -36,3 +36,15 @@ set(VITARENDER_PCRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pcrecomp" C
 add_subdirectory(path/to/VitaRender VitaRender)
 target_link_libraries(my_port PRIVATE VitaRender VitaRenderDX)
 ```
+
+## `VitaRenderGxmOverlay` (`VITARENDER_ADDON_GXM_OVERLAY=ON`)
+
+Standalone pure-C11 3.0s splash card & `L+R+SELECT` telemetry/options overlay rendered directly on an external `SceGxmContext` + `SceGxmShaderPatcher` (no OpenGL ES 2.0 layer required; works on both hard-float `vitasdk` and `vitasdk-softfp`):
+
+- **`vren_gxm_overlay.h`** — 4-tab menu (`Cheats`, `Performance`, `Game Options`, `Tools`), per-game item registration, 5 HUD modes, INI persistence, Touch-HUD JPEG screenshots, crash-safe background live logs, and 3.0s studio intro card with QOA boot chime.
+
+```cmake
+set(VITARENDER_ADDON_GXM_OVERLAY ON CACHE BOOL "" FORCE)
+add_subdirectory(path/to/Vitarender VitaRender)
+target_link_libraries(my_port PRIVATE VitaRenderGxmOverlay)
+```

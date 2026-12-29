@@ -14,8 +14,9 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu11 -fsigned-char -mcpu=cortex-a9 -mt
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 
 option(VITARENDER_DEV_TOOLS   "Enable Dev Tools tab in overlay (AI perf recorder, GPU overrides)" OFF)
-option(VITARENDER_ADDON_MEDIA "Build optional VitaRenderMedia addon (mixer, HW MP4 video, VLZ4, ScePvf screen, IME)" OFF)
-option(VITARENDER_ADDON_DX    "Build optional VitaRenderDX addon (COM, DInput8, DSound8 3D, DShow, IO cache, Fibers, Win32)" OFF)
+option(VITARENDER_ADDON_MEDIA       "Build optional VitaRenderMedia addon (mixer, HW MP4 video, VLZ4, ScePvf screen, IME)" OFF)
+option(VITARENDER_ADDON_DX          "Build optional VitaRenderDX addon (COM, DInput8, DSound8 3D, DShow, IO cache, Fibers, Win32)" OFF)
+option(VITARENDER_ADDON_GXM_OVERLAY "Build standalone VitaRenderGxmOverlay addon (raw SceGxm splash & overlay)" OFF)
 set(VITARENDER_PCRECOMP_DIR "" CACHE PATH "Path to pcrecomp (required when VITARENDER_ADDON_DX=ON)")
 
 # --- libVitaRender.a (independent SceGxm runtime, public domain / Unlicense) ---
@@ -132,6 +133,32 @@ if(VITARENDER_ADDON_DX)
     SceCtrl_stub
     SceTouch_stub
     SceIofilemgr_stub
+    m
+  )
+endif()
+
+# --- Optional Standalone Addon: VitaRenderGxmOverlay (raw SceGxm, no GL ES 2.0 dependency) ---
+if(VITARENDER_ADDON_GXM_OVERLAY)
+  add_library(VitaRenderGxmOverlay STATIC
+    addons/gxm_overlay/src/vren_gxm_overlay.c
+    src/vren_jpeg.c
+  )
+  target_include_directories(VitaRenderGxmOverlay
+    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/addons/gxm_overlay/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+  target_compile_options(VitaRenderGxmOverlay PRIVATE -O3 -mfpu=neon)
+  target_link_libraries(VitaRenderGxmOverlay PUBLIC
+    SceGxm_stub
+    SceShaccCg_stub
+    SceCtrl_stub
+    SceTouch_stub
+    SceRtc_stub
+    ScePower_stub
+    SceAudio_stub
+    SceAppMgr_stub
+    SceIofilemgr_stub
+    SceSysmodule_stub
     m
   )
 endif()
