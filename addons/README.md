@@ -29,6 +29,7 @@ Generic DirectX 8/9, DirectShow & Win32 HLE building blocks for statically recom
 - **`vren_dx_dshow.h`** — DirectShow filter graph & VMR-9 renderless video HLE over `vren_video` (hardware MP4 playback with surface allocator and fullscreen presenter callbacks).
 - **`vren_dx_d3dx9.h`** — Standard D3DX9 vector, quaternion, and LH/RH matrix math HLE shims.
 - **`vren_dx_gdi_font.h`** — Dynamic GDI32 font rasterization (`CreateFontIndirectA/W`, `GetTextMetricsA/W`, `GetGlyphIndicesW`, `GetGlyphOutlineW`) backed by PS Vita `ScePvf` (Latin + Japanese).
+- **`vren_dx_steam.h`** — Configurable offline `steam_api.dll` HLE stubs with automatic PS Vita OS language detection.
 - **`vren_dx_iocache.h`** — Win32 read-only RAM LRU read cache + transparent single-file 64 KiB block VLZ4 archive reader and host VFS (`vrenDxVfs*`).
 - **`vren_dx_fiber.h`** — Win32 cooperative Fibers (`ConvertThreadToFiber`, `CreateFiber`, `SwitchToFiber`, `DeleteFiber`, `GetFiberData`) in ARMv7 assembly with kernel-stack pool support.
 - **`vren_dx_win32.h`** — Common Win32 extras (`kernel32` `CreateFileW`/TZ/affinity, `shlwapi`, `shfolder`, `shell32`, `user32` display/window helpers).

@@ -15,7 +15,7 @@ set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 
 option(VITARENDER_DEV_TOOLS   "Enable Dev Tools tab in overlay (AI perf recorder, GPU overrides)" OFF)
 option(VITARENDER_ADDON_MEDIA       "Build optional VitaRenderMedia addon (mixer, HW MP4 video, VLZ4, ScePvf screen, IME)" OFF)
-option(VITARENDER_ADDON_DX          "Build optional VitaRenderDX addon (COM, DInput8, DSound8 3D, DShow, IO cache, Fibers, Win32)" OFF)
+option(VITARENDER_ADDON_DX          "Build optional VitaRenderDX addon (COM, DInput8, XInput, DSound8 3D, DShow, D3DX9, GDI Font, Steam, IO cache, Fibers, Win32)" OFF)
 option(VITARENDER_ADDON_GXM_OVERLAY "Build standalone VitaRenderGxmOverlay addon (raw SceGxm splash & overlay)" OFF)
 set(VITARENDER_PCRECOMP_DIR "" CACHE PATH "Path to pcrecomp (required when VITARENDER_ADDON_DX=ON)")
 
@@ -120,6 +120,7 @@ if(VITARENDER_ADDON_DX)
     addons/dx/src/vren_dx_dshow.c
     addons/dx/src/vren_dx_d3dx9.c
     addons/dx/src/vren_dx_gdi_font.c
+    addons/dx/src/vren_dx_steam.c
     addons/dx/src/vren_dx_iocache.c
     addons/dx/src/vren_dx_fiber.c
     addons/dx/src/vren_dx_fiber_arm.S
@@ -136,6 +137,7 @@ if(VITARENDER_ADDON_DX)
     SceCtrl_stub
     SceTouch_stub
     SceIofilemgr_stub
+    SceAppUtil_stub
     m
   )
 endif()
