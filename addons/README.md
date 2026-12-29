@@ -32,7 +32,7 @@ Generic DirectX 8/9, DirectShow & Win32 HLE building blocks for statically recom
 - **`vren_dx_steam.h`** — Configurable offline `steam_api.dll` HLE stubs with automatic PS Vita OS language detection.
 - **`vren_dx_iocache.h`** — Win32 read-only RAM LRU read cache + transparent single-file 64 KiB block VLZ4 archive reader and host VFS (`vrenDxVfs*`).
 - **`vren_dx_fiber.h`** — Win32 cooperative Fibers (`ConvertThreadToFiber`, `CreateFiber`, `SwitchToFiber`, `DeleteFiber`, `GetFiberData`) in ARMv7 assembly with kernel-stack pool support.
-- **`vren_dx_win32.h`** — Common Win32 extras (`kernel32` `CreateFileW`/TZ/affinity, `shlwapi`, `shfolder`, `shell32`, `user32` display/window helpers).
+- **`vren_dx_win32.h`** — Common Win32 extras (`vren_dx_win32_shims`) plus optional Vista+/MSVC 2010+ shims (`vren_dx_win32_modern_shims`: FLS, SList, InitOnce, Pointer encode, `GetTickCount64`, `GetFileSizeEx`/`SetFilePointerEx`, processor info, offline IMM32/OLEAUT32/Crypt/WS2_32).
 
 ```cmake
 set(VITARENDER_ADDON_DX ON CACHE BOOL "" FORCE)
