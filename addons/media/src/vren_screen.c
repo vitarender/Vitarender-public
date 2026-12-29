@@ -25,9 +25,18 @@
 #define VREN_SCR_MAX_LINES 18
 
 /* ScePvf float parameters use ARM AAPCS-VFP even when built with vitasdk-softfp */
+#ifndef __ARM_PCS_VFP
 typedef ScePvfError (*VrenPvfEmFn)(ScePvfLibId, ScePvfFloat32) __attribute__((pcs("aapcs-vfp")));
 typedef ScePvfError (*VrenPvfResFn)(ScePvfLibId, ScePvfFloat32, ScePvfFloat32) __attribute__((pcs("aapcs-vfp")));
 typedef ScePvfError (*VrenPvfSizeFn)(ScePvfFontId, ScePvfFloat32, ScePvfFloat32) __attribute__((pcs("aapcs-vfp")));
+#define VREN_PVF_SET_EM(lib, v)         ((VrenPvfEmFn)(void *)scePvfSetEM)((lib), (v))
+#define VREN_PVF_SET_RES(lib, h, v)     ((VrenPvfResFn)(void *)scePvfSetResolution)((lib), (h), (v))
+#define VREN_PVF_SET_SIZE(f, h, v)      ((VrenPvfSizeFn)(void *)scePvfSetCharSize)((f), (h), (v))
+#else
+#define VREN_PVF_SET_EM(lib, v)         scePvfSetEM((lib), (v))
+#define VREN_PVF_SET_RES(lib, h, v)     scePvfSetResolution((lib), (h), (v))
+#define VREN_PVF_SET_SIZE(f, h, v)      scePvfSetCharSize((f), (h), (v))
+#endif
 
 typedef struct VrenLineTex {
     GLuint tex;
@@ -57,8 +66,8 @@ static bool pvfInit(void) {
     ScePvfError err = 0;
     g_pvf_lib = scePvfNewLib(&init, &err);
     if (err) return false;
-    ((VrenPvfEmFn)(void *)scePvfSetEM)(g_pvf_lib, 72.0f / (10.125f * 128.0f));
-    ((VrenPvfResFn)(void *)scePvfSetResolution)(g_pvf_lib, 128.0f, 128.0f);
+    VREN_PVF_SET_EM(g_pvf_lib, 72.0f / (10.125f * 128.0f));
+    VREN_PVF_SET_RES(g_pvf_lib, 128.0f, 128.0f);
 
     ScePvfFontStyleInfo style;
     memset(&style, 0, sizeof(style));
@@ -74,13 +83,13 @@ static bool pvfInit(void) {
     float size = 10.125f;
     ScePvfCharInfo a, g;
     for (int pass = 0; pass < 2; ++pass) {
-        ((VrenPvfSizeFn)(void *)scePvfSetCharSize)(g_pvf_font, size, size);
+        VREN_PVF_SET_SIZE(g_pvf_font, size, size);
         if (scePvfGetCharInfo(g_pvf_font, 'A', &a) != 0) return false;
         float cap = a.glyphMetrics.horizontalBearingY64 / 64.0f;
         if (cap < 1.0f) return false;
         size *= VREN_SCR_CAP_PX / cap;
     }
-    ((VrenPvfSizeFn)(void *)scePvfSetCharSize)(g_pvf_font, size, size);
+    VREN_PVF_SET_SIZE(g_pvf_font, size, size);
     if (scePvfGetCharInfo(g_pvf_font, 'A', &a) != 0 ||
         scePvfGetCharInfo(g_pvf_font, 'g', &g) != 0) {
         return false;

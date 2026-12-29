@@ -497,6 +497,7 @@ extern VrenRuntime g_vren;
  * PS Vita OS system modules (libSceGxm) use ARM AAPCS-VFP (hard-float) ABI
  * for floating-point parameters even when user code is built with vitasdk-softfp.
  */
+#ifndef __ARM_PCS_VFP
 typedef void (__attribute__((pcs("aapcs-vfp"))) *VrenFnGxmSetViewport)(
     SceGxmContext *, float, float, float, float, float, float);
 typedef void (__attribute__((pcs("aapcs-vfp"))) *VrenFnGxmSetBgDepth)(
@@ -514,6 +515,18 @@ static inline void vrenGxmSetBgDepthVfp(SceGxmDepthStencilSurface *ds, float dep
     VrenFnGxmSetBgDepth fn = (VrenFnGxmSetBgDepth)(void *)sceGxmDepthStencilSurfaceSetBackgroundDepth;
     fn(ds, depth);
 }
+#else
+static inline void vrenGxmSetViewportVfp(SceGxmContext *ctx,
+                                        float x_off, float x_scale,
+                                        float y_off, float y_scale,
+                                        float z_off, float z_scale) {
+    sceGxmSetViewport(ctx, x_off, x_scale, y_off, y_scale, z_off, z_scale);
+}
+
+static inline void vrenGxmSetBgDepthVfp(SceGxmDepthStencilSurface *ds, float depth) {
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(ds, depth);
+}
+#endif
 
 /* Internal module hooks */
 void vrenLogInit(const char *path);
