@@ -183,6 +183,7 @@ static uint32_t  g_prev_btns    = 0;
 static bool      g_combo_prev   = false;
 static char      g_toast[128]   = "";
 static int       g_toast_frames = 0;
+static uint32_t  g_toast_seq    = 0u;
 
 /* Touch-to-screenshot HUD hit box & background JPG saver state */
 static bool      g_hud_rect_valid = false;
@@ -250,6 +251,11 @@ static const char k_ui_fs[] =
 static void setToast(const char *msg) {
     snprintf(g_toast, sizeof(g_toast), "%s", msg ? msg : "");
     g_toast_frames = 140;
+    g_toast_seq++;
+}
+
+void vrenSetOverlayToast(const char *msg) {
+    setToast(msg);
 }
 
 static void applyClockPreset(int preset) {
@@ -2409,10 +2415,31 @@ static void formatCustomValue(const VrenCustomItem *it, char *val, size_t cap, b
     }
 }
 
+static void showCheatToast(const VrenCustomItem *it) {
+    if (!it || it->kind == VREN_ITEM_SECTION) return;
+    char msg[128];
+    if (it->kind == VREN_ITEM_BOOL) {
+        bool on = it->bptr ? *it->bptr : false;
+        snprintf(msg, sizeof(msg), "%s: %s", it->label, on ? "ON" : "OFF");
+    } else if (it->kind == VREN_ITEM_INT) {
+        char val[64];
+        bool dummy = false;
+        formatCustomValue(it, val, sizeof(val), &dummy);
+        snprintf(msg, sizeof(msg), "%s: %s", it->label, val);
+    } else {
+        snprintf(msg, sizeof(msg), "%s: Activated", it->label);
+    }
+    setToast(msg);
+}
+
 static void applyMenuAction(int tab, int idx, int dir) {
     if (tab == VREN_TAB_CHEATS) {
         if (idx >= 0 && idx < g_cheat_count) {
+            uint32_t seq_before = g_toast_seq;
             adjustCustomItem(&g_cheat_items[idx], dir);
+            if (g_toast_seq == seq_before) {
+                showCheatToast(&g_cheat_items[idx]);
+            }
         }
         return;
     }
@@ -3449,16 +3476,17 @@ void vrenOverlayDraw(void) {
         drawInGameMenu();
     }
 
-    if (g_toast_frames > 0) {
+    if (g_toast_frames > 0 && g_toast[0]) {
         float tr, tg, tb;
         vrenOverlayGetThemeRgb(&tr, &tg, &tb);
+        float alpha = (g_toast_frames < 20) ? ((float)g_toast_frames / 20.0f) : 1.0f;
         float tw = vrenOverlayMeasureText(0.94f, g_toast) + 28.0f;
         float tx = ((float)g_vren.fb_width - tw) * 0.5f;
         float ty = g_vren.ov.menu_open ? 18.0f : ((float)g_vren.fb_height - 44.0f);
         vrenOverlayDrawRect(tx, ty, tw, 28.0f,
-                            0.03f + tr * 0.10f, 0.04f + tg * 0.10f, 0.07f + tb * 0.10f, 0.94f);
-        vrenOverlayDrawRect(tx, ty, tw, 2.0f, tr, tg, tb, 0.98f);
-        vrenOverlayDrawText(tx + 14.0f, ty + 4.0f, 0.94f, 0.95f, 0.98f, 1.00f, 1.0f, g_toast);
+                            0.03f + tr * 0.10f, 0.04f + tg * 0.10f, 0.07f + tb * 0.10f, 0.94f * alpha);
+        vrenOverlayDrawRect(tx, ty, tw, 2.0f, tr, tg, tb, 0.98f * alpha);
+        vrenOverlayDrawText(tx + 14.0f, ty + 4.0f, 0.94f, 0.95f, 0.98f, 1.00f, alpha, g_toast);
         g_toast_frames--;
     }
 

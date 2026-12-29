@@ -242,6 +242,9 @@ void vrenMarkLastItemRequiresRestart(void);
 /* Manually display the "Restart Required" modal dialog from any custom option callback */
 void vrenNotifyRestartRequired(const char *option_name);
 
+/* Display a brief toast banner in the overlay (callable from custom cheat/option callbacks) */
+void vrenSetOverlayToast(const char *msg);
+
 /* Register optional per-game callback(s) invoked when the user confirms
  * Reset to Defaults (Triangle) inside the in-game menu (up to 8 listeners).
  * vrenSetResetDefaultsCallback adds/updates a listener (or clears all if fn == NULL). */
