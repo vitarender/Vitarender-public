@@ -127,6 +127,8 @@ void *vrenAlloc(uint32_t size, VrenMemPool pool);
 void *vrenAllocAligned(uint32_t size, uint32_t alignment, VrenMemPool pool);
 void  vrenFree(void *ptr);
 void  vrenDeferredFree(void *ptr); /* Freed safely after GPU finishes in-flight frames */
+void  vrenGcFlushAll(void);        /* Immediately execute all queued deferred frees (after vrenFinish/glFinish) */
+uint32_t vrenGcPendingCount(void); /* Number of deferred-free items waiting for GPU completion */
 
 /* High-speed per-frame bump allocator in GPU-mapped RAM (reset automatically on swap) */
 void *vrenAllocScratch(uint32_t size, uint32_t alignment);
