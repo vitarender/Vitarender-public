@@ -118,6 +118,7 @@ if(VITARENDER_ADDON_DX)
     addons/dx/src/vren_dx_xinput.c
     addons/dx/src/vren_dx_dsound8.c
     addons/dx/src/vren_dx_dshow.c
+    addons/dx/src/vren_dx_d3dx9.c
     addons/dx/src/vren_dx_gdi_font.c
     addons/dx/src/vren_dx_iocache.c
     addons/dx/src/vren_dx_fiber.c
