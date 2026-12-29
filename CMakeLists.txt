@@ -115,6 +115,7 @@ if(VITARENDER_ADDON_DX)
   add_library(VitaRenderDX STATIC
     addons/dx/src/vren_dx_com.c
     addons/dx/src/vren_dx_dinput8.c
+    addons/dx/src/vren_dx_xinput.c
     addons/dx/src/vren_dx_dsound8.c
     addons/dx/src/vren_dx_dshow.c
     addons/dx/src/vren_dx_iocache.c

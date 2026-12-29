@@ -24,6 +24,7 @@ Generic DirectX 8/9, DirectShow & Win32 HLE building blocks for statically recom
 
 - **`vren_dx_com.h`** — COM vtable builder and automatic `stdcall` stub generator (D3D8, D3D9/9Ex, D3DX9, DInput8, DSound8, DS3D, DirectShow/VMR-9).
 - **`vren_dx_dinput8.h`** — DirectInput 8 HLE (gamepad with optional radial/per-axis deadzone, reverse axis enumeration, rear touch, D-Pad override, POV hat, keyboard, mouse, and button/key/`filter_joy` callbacks).
+- **`vren_dx_xinput.h`** — XInput 1.3 / 1.4 / 9.1.0 HLE (named exports + ordinals `#2..#8`, optional live rear-touch LT/RT toggle, deadzone, filter callback, automatic VitaRender menu input blocking).
 - **`vren_dx_dsound8.h`** — DirectSound 8 + DirectSound3D HLE (static/streaming/duplicate buffers, 3D distance attenuation & stereo panning, backed by `vren_mixer`).
 - **`vren_dx_dshow.h`** — DirectShow filter graph & VMR-9 renderless video HLE over `vren_video` (hardware MP4 playback with surface allocator and fullscreen presenter callbacks).
 - **`vren_dx_iocache.h`** — Win32 read-only RAM LRU read cache + transparent single-file 64 KiB block VLZ4 archive reader and host VFS (`vrenDxVfs*`).
