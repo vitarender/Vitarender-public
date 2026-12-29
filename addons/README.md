@@ -10,6 +10,7 @@ Standalone PS Vita media/storage helpers (no `pcrecomp`/`win32hle` dependency):
 - **`vren_video.h`** — Hardware H.264 + AAC `.mp4` player (`SceAvcdec` + `SceAudiodec`, Core 3 audio thread, loop/pause/volume, automatic Vita3K YUV420P2 fallback).
 - **`vren_lz4.h` / `vren_vlz4.h`** — Seekable 64 KiB block-LZ4 (`.vlz4`) container reader with O(1) lookup, virtual directory queries, and optional `mods/` loose-file & `mods/*.vlz4` overrides.
 - **`vren_screen.h`** — Fullscreen `ScePvf` message & fatal error screen over VitaRender with automatic `SceMsgDialog` fallback when `libshacccg.suprx` is absent.
+- **`vren_ime.h`** — Native PS Vita on-screen keyboard (`SceImeDialog`) with UTF-8 ↔ UTF-16LE conversion and automatic `SceCommonDialog` presentation during `vrenSwapBuffers()`.
 
 ```cmake
 set(VITARENDER_ADDON_MEDIA ON CACHE BOOL "" FORCE)

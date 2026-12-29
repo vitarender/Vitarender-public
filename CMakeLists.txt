@@ -14,7 +14,7 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu11 -fsigned-char -mcpu=cortex-a9 -mt
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 
 option(VITARENDER_DEV_TOOLS   "Enable Dev Tools tab in overlay (AI perf recorder, GPU overrides)" OFF)
-option(VITARENDER_ADDON_MEDIA "Build optional VitaRenderMedia addon (mixer, HW MP4 video, VLZ4, ScePvf screen)" OFF)
+option(VITARENDER_ADDON_MEDIA "Build optional VitaRenderMedia addon (mixer, HW MP4 video, VLZ4, ScePvf screen, IME)" OFF)
 option(VITARENDER_ADDON_DX    "Build optional VitaRenderDX addon (COM, DInput8, DSound8 3D, DShow, IO cache, Fibers, Win32)" OFF)
 set(VITARENDER_PCRECOMP_DIR "" CACHE PATH "Path to pcrecomp (required when VITARENDER_ADDON_DX=ON)")
 
@@ -87,6 +87,7 @@ if(VITARENDER_ADDON_MEDIA OR VITARENDER_ADDON_DX)
     addons/media/src/vren_video.c
     addons/media/src/vren_vlz4.c
     addons/media/src/vren_screen.c
+    addons/media/src/vren_ime.c
   )
   target_include_directories(VitaRenderMedia
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/addons/media/include

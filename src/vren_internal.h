@@ -444,6 +444,7 @@ typedef struct VrenRuntime {
     /* Optional client-array small-draw auto-batcher (default disabled) */
     bool                  batch_enabled;
     bool                  alpha_tex_rgb_one;
+    bool                  common_dialog_active;
     void                (*ffp_flush_fn)(void);
     bool                  ffp_batch_pending;
     bool                  batch_layout_valid;

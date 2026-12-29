@@ -158,6 +158,9 @@ void vrenTexImagePaletted8(uint32_t target, uint32_t width, uint32_t height,
                            const uint8_t *indices, const uint32_t *palette_abgr256);
 void vrenTexSetPalette8(uint32_t target, const uint32_t *palette_abgr256);
 
+/* Keep SceCommonDialog rendering active during plain vrenSwapBuffers() (used by vren_ime). */
+void vrenSetCommonDialogActive(bool active);
+
 /* Memory inspection */
 uint32_t vrenMemTotal(VrenMemPool pool);
 uint32_t vrenMemFree(VrenMemPool pool);

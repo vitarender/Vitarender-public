@@ -811,7 +811,7 @@ void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
         g_vren.st.bound_fbo        = prev_fbo;
     }
 
-    if (update_common_dialog) {
+    if (update_common_dialog || g_vren.common_dialog_active) {
         SceCommonDialogUpdateParam up;
         memset(&up, 0, sizeof(up));
         up.renderTarget.colorFormat    = SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR;
@@ -900,6 +900,10 @@ void vrenSwapBuffers(bool wait_vblank) {
 
 void vrenSetEs1AlphaTextures(bool enable) {
     g_vren.alpha_tex_rgb_one = enable;
+}
+
+void vrenSetCommonDialogActive(bool active) {
+    g_vren.common_dialog_active = active;
 }
 
 void vrenFinish(void) {
