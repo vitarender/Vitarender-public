@@ -152,6 +152,12 @@ void vrenFlushBatch(void);
  * Default false uses standard ES 2.0 U8_R000 (0,0,0,A). Affects subsequent glTexImage2D. */
 void vrenSetEs1AlphaTextures(bool enable);
 
+/* Hardware 8-bit paletted textures (SCE_GXM_TEXTURE_FORMAT_P8_ABGR, 1 bpp + 1 KiB palette).
+ * Palette entries are 32-bit ABGR (0xAABBGGRR). Enforces POINT filtering on SGX543. */
+void vrenTexImagePaletted8(uint32_t target, uint32_t width, uint32_t height,
+                           const uint8_t *indices, const uint32_t *palette_abgr256);
+void vrenTexSetPalette8(uint32_t target, const uint32_t *palette_abgr256);
+
 /* Memory inspection */
 uint32_t vrenMemTotal(VrenMemPool pool);
 uint32_t vrenMemFree(VrenMemPool pool);

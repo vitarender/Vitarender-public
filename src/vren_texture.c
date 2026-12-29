@@ -192,8 +192,9 @@ static uint32_t g_swiz_tmp_cap = 0;
 
 void vrenTextureDestroyAll(void) {
     for (int i = 1; i < VREN_MAX_TEXTURES; ++i) {
-        if (g_vren.textures[i].used && g_vren.textures[i].data) {
-            vrenFree(g_vren.textures[i].data);
+        if (g_vren.textures[i].used) {
+            if (g_vren.textures[i].data) vrenFree(g_vren.textures[i].data);
+            if (g_vren.textures[i].palette_data) vrenFree(g_vren.textures[i].palette_data);
         }
         memset(&g_vren.textures[i], 0, sizeof(VrenTextureObj));
     }
@@ -222,7 +223,10 @@ void vrenTextureApplyParams(VrenTextureObj *t) {
     if (!t || !t->valid) return;
     SceGxmTextureFilter mag_f = mapFilter(t->mag_filter);
     SceGxmTextureFilter min_f = mapFilter(t->min_filter);
-    if (!g_vren.in_splash && g_vren.ov.tex_filter == 1) {
+    if (t->is_paletted) {
+        /* SGX543 P8/P4 paletted textures require POINT filtering in hardware */
+        mag_f = min_f = SCE_GXM_TEXTURE_FILTER_POINT;
+    } else if (!g_vren.in_splash && g_vren.ov.tex_filter == 1) {
         mag_f = min_f = SCE_GXM_TEXTURE_FILTER_LINEAR;
     } else if (!g_vren.in_splash && g_vren.ov.tex_filter == 2) {
         mag_f = min_f = SCE_GXM_TEXTURE_FILTER_POINT;
@@ -473,6 +477,9 @@ void glDeleteTextures(GLsizei n, const GLuint *textures) {
         if (id == 0 || id >= VREN_MAX_TEXTURES || !g_vren.textures[id].used) continue;
         if (g_vren.textures[id].data) {
             vrenDeferredFree(g_vren.textures[id].data);
+        }
+        if (g_vren.textures[id].palette_data) {
+            vrenDeferredFree(g_vren.textures[id].palette_data);
         }
         vrenFboNotifyTexChanged(id, true);
         for (uint32_t u = 0; u < VREN_MAX_TEX_UNITS; ++u) {
@@ -950,6 +957,11 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         vrenDeferredFree(t->data);
         t->data = NULL;
     }
+    if (t->palette_data) {
+        vrenDeferredFree(t->palette_data);
+        t->palette_data = NULL;
+    }
+    t->is_paletted = false;
 
     /* Prefer CDRAM (VRAM) for textures; spill cleanly to GPU-mapped RAM if VRAM is full */
     void *gpu_mem = vrenAllocAligned(alloc_bytes, 64u, VREN_MEM_VRAM);
@@ -1239,6 +1251,123 @@ static uint32_t calcPvrtcLevelBytes(uint32_t w, uint32_t h, bool is_2bpp) {
     }
 }
 
+static uint32_t palEntryToAbgr32(uint32_t sub, const uint8_t *p) {
+    if (sub == 0u) {
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | 0xFF000000u;
+    }
+    if (sub == 1u) {
+        uint32_t v;
+        memcpy(&v, p, 4u);
+        return v;
+    }
+    uint16_t v16;
+    memcpy(&v16, p, 2u);
+    if (sub == 2u) {
+        uint32_t r = ((v16 >> 11) & 0x1Fu); r = (r << 3) | (r >> 2);
+        uint32_t g = ((v16 >>  5) & 0x3Fu); g = (g << 2) | (g >> 4);
+        uint32_t b = ( v16        & 0x1Fu); b = (b << 3) | (b >> 2);
+        return r | (g << 8) | (b << 16) | 0xFF000000u;
+    }
+    if (sub == 3u) {
+        uint32_t r = ((v16 >> 12) & 0xFu) * 17u;
+        uint32_t g = ((v16 >>  8) & 0xFu) * 17u;
+        uint32_t b = ((v16 >>  4) & 0xFu) * 17u;
+        uint32_t a = ( v16        & 0xFu) * 17u;
+        return r | (g << 8) | (b << 16) | (a << 24);
+    }
+    uint32_t r = ((v16 >> 11) & 0x1Fu); r = (r << 3) | (r >> 2);
+    uint32_t g = ((v16 >>  6) & 0x1Fu); g = (g << 3) | (g >> 2);
+    uint32_t b = ((v16 >>  1) & 0x1Fu); b = (b << 3) | (b >> 2);
+    uint32_t a = (v16 & 1u) ? 255u : 0u;
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+static bool uploadPaletted8Hw(VrenTextureObj *t, uint32_t w, uint32_t h, uint32_t num_levels,
+                              const uint8_t *indices, const uint32_t *palette_abgr256)
+{
+    if (!t || w == 0u || h == 0u || w > 4096u || h > 4096u || !palette_abgr256) return false;
+    bool use_swizzle = isPow2(w) && isPow2(h);
+    uint32_t max_l = use_swizzle ? calcMaxMipLevels(w, h) : 1u;
+    if (num_levels < 1u) num_levels = 1u;
+    if (num_levels > max_l) num_levels = max_l;
+
+    uint32_t stride_px   = use_swizzle ? w : VREN_ALIGN_UP(w, 8u);
+    uint32_t alloc_bytes = (use_swizzle && num_levels > 1u)
+                         ? calcSwizzledMipChainBytes(w, h, 1u, 0u)
+                         : (stride_px * h);
+    if (alloc_bytes < 64u) alloc_bytes = 64u;
+
+    void *gpu_mem = vrenAllocAligned(alloc_bytes, 64u, VREN_MEM_VRAM);
+    if (!gpu_mem) gpu_mem = vrenAllocAligned(alloc_bytes, 64u, VREN_MEM_RAM);
+    void *pal_mem = vrenAllocAligned(1024u, 64u, VREN_MEM_VRAM);
+    if (!pal_mem) pal_mem = vrenAllocAligned(1024u, 64u, VREN_MEM_RAM);
+    if (!gpu_mem || !pal_mem) {
+        if (gpu_mem) vrenFree(gpu_mem);
+        if (pal_mem) vrenFree(pal_mem);
+        g_vren.st.last_error = GL_OUT_OF_MEMORY;
+        return false;
+    }
+
+    memcpy(pal_mem, palette_abgr256, 1024u);
+
+    if (indices) {
+        if (use_swizzle) {
+            const uint8_t *src = indices;
+            for (uint32_t l = 0u; l < num_levels; ++l) {
+                uint32_t lw  = w >> l; if (lw == 0u) lw = 1u;
+                uint32_t lh  = h >> l; if (lh == 0u) lh = 1u;
+                uint32_t off = calcSwizzledMipOffset(w, h, 1u, 0u, l);
+                copyRowsToSwizzled((uint8_t *)gpu_mem + off, lw, lh, 0u, 0u,
+                                   src, lw, lh, 1u, false, 1u);
+                src += lw * lh;
+            }
+        } else {
+            copyRowsToTex((uint8_t *)gpu_mem, stride_px, indices, w, h, 1u, false, 1u);
+        }
+    } else {
+        memset(gpu_mem, 0, alloc_bytes);
+    }
+    __sync_synchronize();
+
+    SceGxmTexture new_tex;
+    uint32_t mip_arg = (use_swizzle && num_levels > 1u) ? num_levels : 0u;
+    int r = use_swizzle
+          ? sceGxmTextureInitSwizzled(&new_tex, gpu_mem, SCE_GXM_TEXTURE_FORMAT_P8_ABGR, w, h, mip_arg)
+          : sceGxmTextureInitLinear(&new_tex, gpu_mem, SCE_GXM_TEXTURE_FORMAT_P8_ABGR, w, h, 0);
+    if (r < 0 || sceGxmTextureSetPalette(&new_tex, pal_mem) < 0) {
+        vrenFree(gpu_mem);
+        vrenFree(pal_mem);
+        g_vren.st.last_error = GL_INVALID_OPERATION;
+        return false;
+    }
+
+    if (t->data)         vrenDeferredFree(t->data);
+    if (t->palette_data) vrenDeferredFree(t->palette_data);
+
+    t->gxm_tex           = new_tex;
+    t->data              = gpu_mem;
+    t->palette_data      = pal_mem;
+    t->alloc_bytes       = alloc_bytes;
+    t->width             = w;
+    t->height            = h;
+    t->stride_px         = stride_px;
+    t->bpp               = 1u;
+    t->block_bytes       = 0u;
+    t->mip_count         = num_levels;
+    t->gxm_fmt           = SCE_GXM_TEXTURE_FORMAT_P8_ABGR;
+    t->is_fbo_target     = false;
+    t->is_tiled_fbo      = false;
+    t->is_linear_strided = false;
+    t->is_swizzled       = use_swizzle;
+    t->is_cube           = false;
+    t->is_paletted       = true;
+    t->cube_face_stride  = 0u;
+    t->valid             = true;
+    vrenTextureApplyParams(t);
+    invalidateCachedGxmTex(&t->gxm_tex);
+    return true;
+}
+
 static bool uploadPalettedCompressedTex(GLenum internalformat, GLint level,
                                         uint32_t w, uint32_t h,
                                         uint32_t imageSize, const uint8_t *data)
@@ -1279,6 +1408,19 @@ static bool uploadPalettedCompressedTex(GLenum internalformat, GLint level,
     if (!data || imageSize < need) {
         g_vren.st.last_error = GL_INVALID_VALUE;
         return true;
+    }
+
+    /* Native SGX543 hardware P8_ABGR path (1 bpp + 1 KiB palette -> 75% VRAM savings) */
+    if (is_8bit) {
+        VrenTextureObj *t = getBoundTexture();
+        if (!t) return true;
+        uint32_t pal_abgr[256];
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            pal_abgr[i] = palEntryToAbgr32(sub, data + i * entry_bytes);
+        }
+        if (uploadPaletted8Hw(t, w, h, num_levels, data + pal_bytes, pal_abgr)) {
+            return true;
+        }
     }
 
     uint32_t lut32[256];
@@ -1664,6 +1806,11 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
         vrenDeferredFree(t->data);
         t->data = NULL;
     }
+    if (t->palette_data) {
+        vrenDeferredFree(t->palette_data);
+        t->palette_data = NULL;
+    }
+    t->is_paletted = false;
 
     void *gpu_mem = vrenAllocAligned(alloc_bytes, 64u, VREN_MEM_VRAM);
     if (!gpu_mem) {
@@ -1931,6 +2078,39 @@ SceGxmTexture *vrenGetGxmTexture(uint32_t target) {
                       : (target == GL_TEXTURE_2D)       ? getBoundTexture() : NULL;
     if (!t || !t->valid) return NULL;
     return &t->gxm_tex;
+}
+
+void vrenTexImagePaletted8(uint32_t target, uint32_t width, uint32_t height,
+                           const uint8_t *indices, const uint32_t *palette_abgr256)
+{
+    if (target != GL_TEXTURE_2D || !palette_abgr256) return;
+    vrenBatchFlushIfPending();
+    VrenTextureObj *t = getBoundTexture();
+    if (!t) return;
+    uploadPaletted8Hw(t, width, height, 1u, indices, palette_abgr256);
+}
+
+void vrenTexSetPalette8(uint32_t target, const uint32_t *palette_abgr256) {
+    if (target != GL_TEXTURE_2D || !palette_abgr256) return;
+    vrenBatchFlushIfPending();
+    VrenTextureObj *t = getBoundTexture();
+    if (!t || !t->valid || !t->is_paletted) return;
+
+    void *pal_mem = vrenAllocAligned(1024u, 64u, VREN_MEM_VRAM);
+    if (!pal_mem) pal_mem = vrenAllocAligned(1024u, 64u, VREN_MEM_RAM);
+    if (!pal_mem) {
+        g_vren.st.last_error = GL_OUT_OF_MEMORY;
+        return;
+    }
+    memcpy(pal_mem, palette_abgr256, 1024u);
+    __sync_synchronize();
+    if (sceGxmTextureSetPalette(&t->gxm_tex, pal_mem) == 0) {
+        if (t->palette_data) vrenDeferredFree(t->palette_data);
+        t->palette_data = pal_mem;
+        invalidateCachedGxmTex(&t->gxm_tex);
+    } else {
+        vrenFree(pal_mem);
+    }
 }
 
 void *vrenGetTexDataPointer(uint32_t target) {

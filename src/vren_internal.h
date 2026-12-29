@@ -59,7 +59,9 @@ typedef struct VrenTextureObj {
     bool                 is_linear_strided;
     bool                 is_swizzled;
     bool                 is_cube;
+    bool                 is_paletted;
     void                *data;
+    void                *palette_data;
     uint32_t             alloc_bytes;
     uint32_t             cube_face_stride;
     uint32_t             width;
