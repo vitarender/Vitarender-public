@@ -111,21 +111,27 @@ static void vrenHashShaderKey(const char *src, uint32_t src_len, GLenum stage,
     *out_h2 = h2;
 }
 
+static bool s_common_cache_dir_ready = false;
+
 static bool vrenBuildShaderCachePath(const char *src, uint32_t src_len, GLenum stage,
                                      char *out_path, size_t out_cap)
 {
-    if (!g_vren.cfg.enable_shader_cache || g_vren.skip_shader_disk_cache || g_vren.in_splash) {
+    if (!g_vren.cfg.enable_shader_cache || g_vren.skip_shader_disk_cache) {
         return false;
     }
-    const char *tid = g_vren.ov.title_id[0] ? g_vren.ov.title_id : "DEFAULT";
-    if (!g_vren.shader_cache_dir_ready) {
+    bool use_common = g_vren.use_common_shader_cache || g_vren.in_splash;
+    const char *tid = use_common
+                    ? "COMMON"
+                    : (g_vren.ov.title_id[0] ? g_vren.ov.title_id : "DEFAULT");
+    bool *dir_ready = use_common ? &s_common_cache_dir_ready : &g_vren.shader_cache_dir_ready;
+    if (!(*dir_ready)) {
         char dir[128];
         sceIoMkdir("ux0:data", 0777);
         sceIoMkdir("ux0:data/vitarender", 0777);
         sceIoMkdir("ux0:data/vitarender/cache", 0777);
         snprintf(dir, sizeof(dir), "ux0:data/vitarender/cache/%s", tid);
         sceIoMkdir(dir, 0777);
-        g_vren.shader_cache_dir_ready = true;
+        *dir_ready = true;
     }
     uint64_t h1 = 0, h2 = 0;
     vrenHashShaderKey(src, src_len, stage, &h1, &h2);
@@ -313,7 +319,7 @@ static const char k_clear_fs_cg[] =
 bool vrenShaderInitInternalClear(void) {
     if (g_vren.clear_ready) return true;
 
-    g_vren.skip_shader_disk_cache = true;
+    g_vren.use_common_shader_cache = true;
     GLuint vs = glCreateShader(GL_VERTEX_SHADER);
     GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
     const char *vsrc = k_clear_vs_cg;
@@ -322,7 +328,7 @@ bool vrenShaderInitInternalClear(void) {
     glShaderSource(fs, 1, &fsrc, NULL);
     glCompileShader(vs);
     glCompileShader(fs);
-    g_vren.skip_shader_disk_cache = false;
+    g_vren.use_common_shader_cache = false;
 
     GLint ok_v = 0, ok_f = 0;
     glGetShaderiv(vs, GL_COMPILE_STATUS, &ok_v);
@@ -398,9 +404,10 @@ static void releaseProgramVariants(VrenProgramObj *p, bool defer) {
     for (int i = 0; i < VREN_MAX_VP_CACHE; ++i) {
         if (p->vp_cache[i].valid && p->vp_cache[i].program) {
             SceGxmVertexProgram *vp = p->vp_cache[i].program;
-            if (g_vren.cur_vp == vp)    g_vren.cur_vp = NULL;
-            if (g_vren.cached_vp == vp) { g_vren.cached_vp = NULL; g_vren.cached_vp_valid = false; }
-            if (g_vren.batch_vp == vp)  { g_vren.batch_vp  = NULL; }
+            if (g_vren.cur_vp == vp)        g_vren.cur_vp = NULL;
+            if (g_vren.cached_vp == vp)     { g_vren.cached_vp = NULL; g_vren.cached_vp_valid = false; }
+            if (g_vren.cached_cli_vp == vp) { g_vren.cached_cli_vp = NULL; g_vren.cached_cli_vp_valid = false; }
+            if (g_vren.batch_vp == vp)      { g_vren.batch_vp  = NULL; }
             if (defer) vrenDeferredReleaseVP(vp);
             else       sceGxmShaderPatcherReleaseVertexProgram(g_vren.patcher, vp);
         }
@@ -461,7 +468,8 @@ void vrenShaderDestroyAll(void) {
     }
     if (g_vren.clear_vtx_gpu) { vrenFree(g_vren.clear_vtx_gpu); g_vren.clear_vtx_gpu = NULL; }
     if (g_vren.clear_idx_gpu) { vrenFree(g_vren.clear_idx_gpu); g_vren.clear_idx_gpu = NULL; }
-    g_vren.clear_ready = false;
+    g_vren.clear_ready       = false;
+    s_common_cache_dir_ready = false;
 
     if (g_vren.shacccg_ready) {
         sceShaccCgReleaseCompiler();
@@ -646,8 +654,10 @@ void glDeleteProgram(GLuint program) {
     g_vren.programs[program].fs_id  = 0;
     g_vren.programs[program].linked = false;
     g_vren.programs[program].used   = false;
-    g_vren.cached_vp_valid = false;
-    g_vren.cached_fp       = NULL;
+    g_vren.cached_vp_valid     = false;
+    g_vren.cached_cli_vp_valid = false;
+    g_vren.cached_cli_vp       = NULL;
+    g_vren.cached_fp           = NULL;
     if (vs_id != 0 && vs_id < VREN_MAX_SHADERS && g_vren.shaders[vs_id].delete_pending && !isShaderAttached(vs_id)) {
         destroyShaderSlot(vs_id, true);
     }
@@ -820,8 +830,10 @@ void glLinkProgram(GLuint program) {
 
     p->linked = true;
     p->info_log[0] = '\0';
-    g_vren.cached_vp_valid = false;
-    g_vren.cached_fp       = NULL;
+    g_vren.cached_vp_valid     = false;
+    g_vren.cached_cli_vp_valid = false;
+    g_vren.cached_cli_vp       = NULL;
+    g_vren.cached_fp           = NULL;
 }
 
 void glUseProgram(GLuint program) {

@@ -30,9 +30,9 @@
  */
 
 typedef struct {
-    float x, y;
-    float u, v;
-    float r, g, b, a;
+    float   x, y;
+    float   u, v;
+    uint8_t r, g, b, a;
 } UiVert;
 
 #define UI_MAX_VERTS 16384
@@ -1299,7 +1299,7 @@ void vrenOverlayInit(void) {
 
     if (!g_vren.shacccg_ready) return;
 
-    g_vren.skip_shader_disk_cache = true;
+    g_vren.use_common_shader_cache = true;
     GLuint vs = glCreateShader(GL_VERTEX_SHADER);
     GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
     const char *vsrc = k_ui_vs;
@@ -1308,7 +1308,7 @@ void vrenOverlayInit(void) {
     glShaderSource(fs, 1, &fsrc, NULL);
     glCompileShader(vs);
     glCompileShader(fs);
-    g_vren.skip_shader_disk_cache = false;
+    g_vren.use_common_shader_cache = false;
     GLint ok_v = 0, ok_f = 0;
     glGetShaderiv(vs, GL_COMPILE_STATUS, &ok_v);
     glGetShaderiv(fs, GL_COMPILE_STATUS, &ok_f);
@@ -1385,10 +1385,16 @@ void vrenOverlayShutdown(void) {
     g_perf_rec_n   = 0;
 #endif
     vrenInputSetMenuOpen(false);
+    if (g_ui_prog != 0) {
+        glDeleteProgram(g_ui_prog);
+        g_ui_prog = 0;
+    }
+    if (g_ui_font_tex != 0) {
+        glDeleteTextures(1, &g_ui_font_tex);
+        g_ui_font_tex = 0;
+    }
     free(g_ui_verts);
-    g_ui_verts    = NULL;
-    g_ui_prog     = 0;
-    g_ui_font_tex = 0;
+    g_ui_verts      = NULL;
     g_vren.ov.ready = false;
 }
 
@@ -1414,7 +1420,14 @@ void vrenOverlayBeginUi(void) {
     g_vren.st.blend_dirty         = true;
     g_vren.st.attrib_layout_dirty = true;
     g_vren.cached_vp_valid        = false;
+    g_vren.cached_cli_vp_valid    = false;
     g_vren.cached_fp              = NULL;
+}
+
+static inline uint8_t uiF2U8(float v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 1.0f) return 255u;
+    return (uint8_t)(v * 255.0f + 0.5f);
 }
 
 static inline void uiPushQuad(float x0, float y0, float x1, float y1,
@@ -1422,13 +1435,14 @@ static inline void uiPushQuad(float x0, float y0, float x1, float y1,
                               float r, float g, float b, float a)
 {
     if (!g_ui_verts || g_ui_vcount + 6u > UI_MAX_VERTS) return;
+    uint8_t cr = uiF2U8(r), cg = uiF2U8(g), cb = uiF2U8(b), ca = uiF2U8(a);
     UiVert *v = &g_ui_verts[g_ui_vcount];
-    v[0] = (UiVert){ x0, y0, u0, v0, r, g, b, a };
-    v[1] = (UiVert){ x1, y0, u1, v0, r, g, b, a };
-    v[2] = (UiVert){ x1, y1, u1, v1, r, g, b, a };
-    v[3] = (UiVert){ x0, y0, u0, v0, r, g, b, a };
-    v[4] = (UiVert){ x1, y1, u1, v1, r, g, b, a };
-    v[5] = (UiVert){ x0, y1, u0, v1, r, g, b, a };
+    v[0] = (UiVert){ x0, y0, u0, v0, cr, cg, cb, ca };
+    v[1] = (UiVert){ x1, y0, u1, v0, cr, cg, cb, ca };
+    v[2] = (UiVert){ x1, y1, u1, v1, cr, cg, cb, ca };
+    v[3] = (UiVert){ x0, y0, u0, v0, cr, cg, cb, ca };
+    v[4] = (UiVert){ x1, y1, u1, v1, cr, cg, cb, ca };
+    v[5] = (UiVert){ x0, y1, u0, v1, cr, cg, cb, ca };
     g_ui_vcount += 6u;
 }
 
@@ -1448,13 +1462,14 @@ void vrenOverlayDrawLine(float x0, float y0, float x1, float y1, float thick,
     if (len < 0.01f) return;
     float nx = -dy / len * (thick * 0.5f);
     float ny =  dx / len * (thick * 0.5f);
+    uint8_t cr = uiF2U8(r), cg = uiF2U8(g), cb = uiF2U8(b), ca = uiF2U8(a);
     UiVert *v = &g_ui_verts[g_ui_vcount];
-    v[0] = (UiVert){ x0 + nx, y0 + ny, ATLAS_WHITE_U, ATLAS_WHITE_V, r, g, b, a };
-    v[1] = (UiVert){ x1 + nx, y1 + ny, ATLAS_WHITE_U, ATLAS_WHITE_V, r, g, b, a };
-    v[2] = (UiVert){ x1 - nx, y1 - ny, ATLAS_WHITE_U, ATLAS_WHITE_V, r, g, b, a };
-    v[3] = (UiVert){ x0 + nx, y0 + ny, ATLAS_WHITE_U, ATLAS_WHITE_V, r, g, b, a };
-    v[4] = (UiVert){ x1 - nx, y1 - ny, ATLAS_WHITE_U, ATLAS_WHITE_V, r, g, b, a };
-    v[5] = (UiVert){ x0 - nx, y0 - ny, ATLAS_WHITE_U, ATLAS_WHITE_V, r, g, b, a };
+    v[0] = (UiVert){ x0 + nx, y0 + ny, ATLAS_WHITE_U, ATLAS_WHITE_V, cr, cg, cb, ca };
+    v[1] = (UiVert){ x1 + nx, y1 + ny, ATLAS_WHITE_U, ATLAS_WHITE_V, cr, cg, cb, ca };
+    v[2] = (UiVert){ x1 - nx, y1 - ny, ATLAS_WHITE_U, ATLAS_WHITE_V, cr, cg, cb, ca };
+    v[3] = (UiVert){ x0 + nx, y0 + ny, ATLAS_WHITE_U, ATLAS_WHITE_V, cr, cg, cb, ca };
+    v[4] = (UiVert){ x1 - nx, y1 - ny, ATLAS_WHITE_U, ATLAS_WHITE_V, cr, cg, cb, ca };
+    v[5] = (UiVert){ x0 - nx, y0 - ny, ATLAS_WHITE_U, ATLAS_WHITE_V, cr, cg, cb, ca };
     g_ui_vcount += 6u;
 }
 
@@ -1530,9 +1545,9 @@ void vrenOverlayEndUi(void) {
         glEnableVertexAttribArray(1);
         glEnableVertexAttribArray(2);
         glDisableVertexAttribArray(3);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), &g_ui_verts[0].x);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), &g_ui_verts[0].u);
-        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(UiVert), &g_ui_verts[0].r);
+        glVertexAttribPointer(0, 2, GL_FLOAT,         GL_FALSE, sizeof(UiVert), &g_ui_verts[0].x);
+        glVertexAttribPointer(1, 2, GL_FLOAT,         GL_FALSE, sizeof(UiVert), &g_ui_verts[0].u);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(UiVert), &g_ui_verts[0].r);
         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)g_ui_vcount);
         vrenBatchFlushIfPending();
 
@@ -1551,6 +1566,8 @@ void vrenOverlayEndUi(void) {
     g_vren.st.attrib_layout_dirty = true;
     g_vren.batch_layout_valid     = false;
     g_vren.cached_vp_valid        = false;
+    g_vren.cached_cli_vp_valid    = false;
+    g_vren.cur_sampler_prog       = 0u;
     g_vren.cached_fp              = NULL;
     g_ui_vcount = 0;
 }

@@ -107,7 +107,7 @@ typedef struct GxmOvSettings {
     int hud_show_mem;
     int touch_shot;     /* Tap Performance HUD to save JPG screenshot */
     int live_log;       /* Crash-safe continuous background log writer */
-    int clock_preset;   /* 0 Max (444/222), 1 Stock (333/166), 2 Battery (266/111) */
+    int clock_preset;   /* 0 App Default, 1 Balanced (333/166), 2 Max (444/222) */
     int vsync_mode;     /* 0 Game Default, 1 V-Sync 60, 2 Lock 30, 3 Uncapped */
     int splash_on;
     int splash_sfx;
@@ -136,7 +136,7 @@ static const char *const k_theme_names[GXM_OV_THEME_COUNT] = {
 };
 static const char *const k_hud_modes[5] = { "Off", "Compact", "Compact Plus", "Full Telemetry", "FPS Only" };
 static const char *const k_hud_pos[4]   = { "Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right" };
-static const char *const k_clocks[3]    = { "Max (444/222)", "Balanced (333/166)", "Battery (266/111)" };
+static const char *const k_clocks[3]    = { "App Default", "Balanced (333/166)", "Max (444/222)" };
 static const char *const k_vsyncs[4]    = { "App Default", "V-Sync 60", "Lock 30", "Uncapped" };
 static const char *const k_tab_names[4] = { "Cheats", "Performance", "Game Options", "Tools" };
 
@@ -250,6 +250,7 @@ static struct {
     SceUInt64            prev_idle[4];
     float                cpu_pct[4];
     int                  arm_mhz, gpu_mhz, bus_mhz;
+    int                  boot_arm_mhz, boot_bus_mhz, boot_gpu_mhz, boot_xbar_mhz;
     int                  bat_pct, bat_temp, bat_chg, bat_volt_mv, bat_rem_mah, bat_min;
     float                bat_watts;
     VrenGxmOverlayStats  host_stats;
@@ -383,11 +384,98 @@ static bool ensureShaccReady(void) {
     return true;
 }
 
+static void hashGxmOvShader(const char *src, uint32_t src_len, bool is_vs,
+                            uint64_t *out_h1, uint64_t *out_h2)
+{
+    uint64_t st = is_vs ? 1ULL : 2ULL;
+    uint64_t h1 = 14695981039346656037ULL ^ st;
+    uint64_t h2 = 0x9E3779B97F4A7C15ULL   ^ ((uint64_t)src_len << 32) ^ st;
+    static const uint8_t k_tag[] = "VREN_GXP_V2";
+    for (size_t i = 0; i < sizeof(k_tag) - 1u; ++i) {
+        h1 ^= k_tag[i];
+        h1 *= 1099511628211ULL;
+        h2 ^= (uint64_t)k_tag[i] + 0x9E3779B97F4A7C15ULL + (h2 << 6) + (h2 >> 2);
+    }
+    const uint8_t *p = (const uint8_t *)src;
+    for (uint32_t i = 0; i < src_len; ++i) {
+        uint8_t b = p[i];
+        h1 ^= b;
+        h1 *= 1099511628211ULL;
+        h2 = (h2 ^ b) * 0x100000001B3ULL;
+        h2 ^= (h2 >> 31);
+    }
+    *out_h1 = h1;
+    *out_h2 = h2;
+}
+
+static void *loadCachedCommonGxp(const char *path) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) return NULL;
+    SceOff sz = sceIoLseek(fd, 0, SCE_SEEK_END);
+    if (sz < 64 || sz > (SceOff)(2u << 20)) {
+        sceIoClose(fd);
+        sceIoRemove(path);
+        return NULL;
+    }
+    sceIoLseek(fd, 0, SCE_SEEK_SET);
+    void *buf = memalign(16, (size_t)sz);
+    if (!buf) {
+        sceIoClose(fd);
+        return NULL;
+    }
+    int rd = sceIoRead(fd, buf, (SceSize)sz);
+    sceIoClose(fd);
+    if (rd != (int)sz || sceGxmProgramCheck((const SceGxmProgram *)buf) != 0) {
+        free(buf);
+        sceIoRemove(path);
+        return NULL;
+    }
+    return buf;
+}
+
+static void saveCachedCommonGxp(const char *path, const void *gxp_buf, uint32_t gxp_sz) {
+    if (!path || !path[0] || !gxp_buf || gxp_sz < 64u || gxp_sz > (2u << 20)) return;
+    char tmp_path[192];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    SceUID fd = sceIoOpen(tmp_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd < 0) return;
+    int wr = sceIoWrite(fd, gxp_buf, gxp_sz);
+    sceIoClose(fd);
+    if (wr == (int)gxp_sz) {
+        sceIoRemove(path);
+        if (sceIoRename(tmp_path, path) < 0) sceIoRemove(tmp_path);
+    } else {
+        sceIoRemove(tmp_path);
+    }
+}
+
 static void *compileCg(const char *src, bool is_vs) {
-    if (!ensureShaccReady() || !src) return NULL;
+    if (!src) return NULL;
+    uint32_t src_len = (uint32_t)strlen(src);
+    if (src_len == 0u) return NULL;
+
+    /* Shared persistent disk .gxp cache in ux0:data/vitarender/cache/COMMON/ */
+    static bool s_cache_dir_ready = false;
+    if (!s_cache_dir_ready) {
+        sceIoMkdir("ux0:data", 0777);
+        sceIoMkdir("ux0:data/vitarender", 0777);
+        sceIoMkdir("ux0:data/vitarender/cache", 0777);
+        sceIoMkdir("ux0:data/vitarender/cache/COMMON", 0777);
+        s_cache_dir_ready = true;
+    }
+    uint64_t h1 = 0, h2 = 0;
+    hashGxmOvShader(src, src_len, is_vs, &h1, &h2);
+    char cache_path[160];
+    snprintf(cache_path, sizeof(cache_path),
+             "ux0:data/vitarender/cache/COMMON/gxmov_%016llx%016llx_%c.gxp",
+             (unsigned long long)h1, (unsigned long long)h2, is_vs ? 'v' : 'f');
+    void *cached = loadCachedCommonGxp(cache_path);
+    if (cached) return cached;
+
+    if (!ensureShaccReady()) return NULL;
     g_shacc_file.fileName = "<vren_gxm_ov>";
     g_shacc_file.text     = src;
-    g_shacc_file.size     = (uint32_t)strlen(src);
+    g_shacc_file.size     = src_len;
 
     SceShaccCgCallbackList cbs;
     sceShaccCgInitializeCallbackList(&cbs, SCE_SHACCCG_TRIVIAL);
@@ -402,16 +490,25 @@ static void *compileCg(const char *src, bool is_vs) {
     opts.entryFunctionName = "main";
     opts.locale            = SCE_SHACCCG_ENGLISH;
     opts.optimizationLevel = 3;
-    opts.useFastmath       = 1;
+    opts.useFastmath       = is_vs ? 0 : 1;
+    opts.useFastprecision  = is_vs ? 0 : 1;
+    opts.useFastint        = is_vs ? 0 : 1;
 
     const SceShaccCgCompileOutput *out = sceShaccCgCompileProgram(&opts, &cbs, 0);
     if (!out || !out->programData || out->programSize == 0u) {
         if (out) sceShaccCgDestroyCompileOutput(out);
         return NULL;
     }
-    void *gxp = memalign(16, out->programSize);
-    if (gxp) memcpy(gxp, out->programData, out->programSize);
+    uint32_t gxp_sz = out->programSize;
+    void *gxp = memalign(16, gxp_sz);
+    if (gxp) memcpy(gxp, out->programData, gxp_sz);
     sceShaccCgDestroyCompileOutput(out);
+    if (!gxp) return NULL;
+    if (sceGxmProgramCheck((const SceGxmProgram *)gxp) != 0) {
+        free(gxp);
+        return NULL;
+    }
+    saveCachedCommonGxp(cache_path, gxp, gxp_sz);
     return gxp;
 }
 
@@ -448,15 +545,15 @@ static void applyClocks(int preset) {
         scePowerSetGpuClockFrequency(166);
         scePowerSetGpuXbarClockFrequency(111);
     } else if (preset == 2) {
-        scePowerSetArmClockFrequency(266);
-        scePowerSetBusClockFrequency(111);
-        scePowerSetGpuClockFrequency(111);
-        scePowerSetGpuXbarClockFrequency(111);
-    } else {
         scePowerSetArmClockFrequency(444);
         scePowerSetBusClockFrequency(222);
         scePowerSetGpuClockFrequency(222);
         scePowerSetGpuXbarClockFrequency(166);
+    } else if (g_ov.boot_arm_mhz > 0) {
+        scePowerSetArmClockFrequency(g_ov.boot_arm_mhz);
+        if (g_ov.boot_bus_mhz  > 0) scePowerSetBusClockFrequency(g_ov.boot_bus_mhz);
+        if (g_ov.boot_gpu_mhz  > 0) scePowerSetGpuClockFrequency(g_ov.boot_gpu_mhz);
+        if (g_ov.boot_xbar_mhz > 0) scePowerSetGpuXbarClockFrequency(g_ov.boot_xbar_mhz);
     }
 }
 
@@ -623,9 +720,13 @@ static void captureScreenshotJpg(void) {
         snprintf(job->short_label, sizeof(job->short_label), "%s", short_lbl);
 
         g_ov.shot_busy = 1;
+        int fb_aff = SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2;
         SceUID thid = sceKernelCreateThread("VREN_JPG", screenshotWorkerThread,
-                                            0x10000100, 0x10000, 0,
-                                            SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, NULL);
+                                            0x10000100, 0x10000, 0, 0x00080000, NULL);
+        if (thid < 0) {
+            thid = sceKernelCreateThread("VREN_JPG", screenshotWorkerThread,
+                                         0x10000100, 0x10000, 0, fb_aff, NULL);
+        }
         if (thid >= 0) {
             if (sceKernelStartThread(thid, sizeof(job), &job) >= 0) {
                 g_ov.shot_flash_frames = 6;
@@ -2641,9 +2742,16 @@ bool vrenGxmOverlayInit(const VrenGxmOverlayConfig *cfg) {
     g_ov.tab         = 1;
     g_ov.bat_pct     = 100;
     g_ov.bat_watts   = -1.0f;
-    g_ov.arm_mhz     = 444;
-    g_ov.gpu_mhz     = 222;
-    g_ov.bus_mhz     = 222;
+    g_ov.arm_mhz       = scePowerGetArmClockFrequency();
+    g_ov.gpu_mhz       = scePowerGetGpuClockFrequency();
+    g_ov.bus_mhz       = scePowerGetBusClockFrequency();
+    g_ov.boot_arm_mhz  = g_ov.arm_mhz;
+    g_ov.boot_bus_mhz  = g_ov.bus_mhz;
+    g_ov.boot_gpu_mhz  = g_ov.gpu_mhz;
+    g_ov.boot_xbar_mhz = scePowerGetGpuXbarClockFrequency();
+    if (g_ov.arm_mhz <= 0) g_ov.arm_mhz = 444;
+    if (g_ov.gpu_mhz <= 0) g_ov.gpu_mhz = 222;
+    if (g_ov.bus_mhz <= 0) g_ov.bus_mhz = 222;
 
     if (cfg->title_id && cfg->title_id[0]) {
         snprintf(g_ov.title_id, sizeof(g_ov.title_id), "%s", cfg->title_id);
@@ -2662,7 +2770,7 @@ bool vrenGxmOverlayInit(const VrenGxmOverlayConfig *cfg) {
     setDefaultSettings(&g_ov.set);
     loadIni();
     if (g_ov.set.live_log) liveLogStart();
-    applyClocks(g_ov.set.clock_preset);
+    if (g_ov.set.clock_preset > 0) applyClocks(g_ov.set.clock_preset);
     applyVsync(g_ov.set.vsync_mode);
     g_ov.inited = true;
     return true;
@@ -2819,10 +2927,18 @@ void vrenGxmOverlayRegisterOptionAction(const char *label, VrenGxmOverlayCallbac
 }
 
 void vrenGxmOverlayAddResetDefaultsCallback(VrenGxmOverlayCallback fn, void *user) {
-    if (!fn || g_ov.n_reset_cbs >= GXM_OV_MAX_RESET_CBS) return;
-    g_ov.reset_cbs[g_ov.n_reset_cbs].fn   = fn;
-    g_ov.reset_cbs[g_ov.n_reset_cbs].user = user;
-    g_ov.n_reset_cbs++;
+    if (!fn) return;
+    for (int i = 0; i < g_ov.n_reset_cbs; ++i) {
+        if (g_ov.reset_cbs[i].fn == fn) {
+            g_ov.reset_cbs[i].user = user;
+            return;
+        }
+    }
+    if (g_ov.n_reset_cbs < GXM_OV_MAX_RESET_CBS) {
+        g_ov.reset_cbs[g_ov.n_reset_cbs].fn   = fn;
+        g_ov.reset_cbs[g_ov.n_reset_cbs].user = user;
+        g_ov.n_reset_cbs++;
+    }
 }
 
 void vrenGxmOverlayClearMenuItems(void) {
