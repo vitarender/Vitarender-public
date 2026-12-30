@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
 
 #define IOC_VLZ4_BLOCK_SIZE  65536u
 #define IOC_VLZ4_RAW_FLAG    0x80000000u
@@ -87,6 +88,37 @@ static IoHandle g_handles[IOC_MAX_HANDLES];
 static uint32_t g_hits, g_misses;
 static uint64_t g_saved_bytes;
 
+static SceKernelLwMutexWork g_ioc_mtx;
+static volatile int         g_ioc_mtx_state; /* 0=uninit, 1=creating, 2=ready */
+
+static void iocLock(void) {
+    int st = __atomic_load_n(&g_ioc_mtx_state, __ATOMIC_ACQUIRE);
+    if (st != 2) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_ioc_mtx_state, &expected, 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (sceKernelCreateLwMutex(&g_ioc_mtx, "vren_dx_ioc",
+                                       SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0, NULL) >= 0) {
+                __atomic_store_n(&g_ioc_mtx_state, 2, __ATOMIC_RELEASE);
+                st = 2;
+            } else {
+                __atomic_store_n(&g_ioc_mtx_state, 0, __ATOMIC_RELEASE);
+            }
+        } else {
+            while ((st = __atomic_load_n(&g_ioc_mtx_state, __ATOMIC_ACQUIRE)) == 1) {
+                sceKernelDelayThread(50);
+            }
+        }
+    }
+    if (st == 2) sceKernelLockLwMutex(&g_ioc_mtx, 1, NULL);
+}
+
+static void iocUnlock(void) {
+    if (__atomic_load_n(&g_ioc_mtx_state, __ATOMIC_ACQUIRE) == 2) {
+        sceKernelUnlockLwMutex(&g_ioc_mtx, 1);
+    }
+}
+
 static recomp_func_t g_orig_createfilea;
 static recomp_func_t g_orig_readfile;
 static recomp_func_t g_orig_setfilepointer;
@@ -110,28 +142,38 @@ static void ensureConfig(void) {
 }
 
 void vrenDxIoCacheInit(const VrenDxIoCacheConfig *cfg) {
+    iocLock();
     if (cfg) g_cfg = *cfg;
     else     vrenDxIoCacheDefaultConfig(&g_cfg);
     if (!g_cfg.extensions) g_cfg.extensions = k_default_exts;
     g_cfg_ready = 1;
 
-    if (g_pool_mem || g_cfg.pool_bytes == 0u) return;
+    if (g_pool_mem || g_cfg.pool_bytes == 0u) {
+        iocUnlock();
+        return;
+    }
     uint32_t aligned = (g_cfg.pool_bytes + 4095u) & ~4095u;
     SceUID blk = sceKernelAllocMemBlock("vren_dx_iocache", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
                                         aligned, NULL);
-    if (blk < 0) return;
+    if (blk < 0) {
+        iocUnlock();
+        return;
+    }
     void *base = NULL;
     if (sceKernelGetMemBlockBase(blk, &base) < 0 || !base) {
         sceKernelFreeMemBlock(blk);
+        iocUnlock();
         return;
     }
     g_pool_uid   = blk;
     g_pool_mem   = (uint8_t *)base;
     g_pool_bytes = aligned;
     g_pool_head  = 0u;
+    iocUnlock();
 }
 
 void vrenDxIoCacheShutdown(void) {
+    iocLock();
     for (uint32_t i = 0u; i < IOC_MAX_HANDLES; ++i) {
         if (g_handles[i].active && g_handles[i].vz && !g_handles[i].vz->cached) {
             free(g_handles[i].vz->blocks);
@@ -161,6 +203,7 @@ void vrenDxIoCacheShutdown(void) {
     g_pool_bytes = 0u;
     g_pool_head  = 0u;
     g_pool_gen   = 0u;
+    iocUnlock();
 }
 
 void vrenDxIoCacheGetStats(uint32_t *out_hits, uint32_t *out_misses, uint64_t *out_saved_bytes) {
@@ -464,26 +507,34 @@ static void k_CreateFileA(void) {
         }
     }
 
+    iocLock();
     int track   = !(access & 0x40000000u) && disp == 3u && isTrackedPath(name);
     uint64_t ph = track ? hashPath(name) : 0ULL;
+    iocUnlock();
     g_orig_createfilea();
     if (redirected) hle_scratch_release(mark);
 
     if (track && g_eax != 0xFFFFFFFFu) {
         int fd = hle_file_fd(g_eax);
+        iocLock();
         Vlz4FileState *vz = vlz4ProbeFd(fd, ph);
         if (vz || g_pool_mem) trackHandle(g_eax, fd, ph, vz);
+        iocUnlock();
     }
 }
 
 static void k_GetFileSize(void) {
     bindOrigShims();
     uint32_t h = A32(0), hi_va = A32(1);
-    IoHandle *ih = findHandle(h);
-    if (ih && ih->vz) {
+    iocLock();
+    IoHandle *ih   = findHandle(h);
+    bool     has_vz = (ih && ih->vz != NULL);
+    uint32_t vz_sz  = has_vz ? ih->vz->orig_size : 0u;
+    iocUnlock();
+    if (has_vz) {
         if (hi_va) MEM32(hi_va) = 0u;
         hle_set_last_error(0u);
-        RET(ih->vz->orig_size, 2);
+        RET(vz_sz, 2);
     }
     g_orig_getfilesize();
 }
@@ -494,31 +545,43 @@ static void k_SetFilePointer(void) {
     int64_t  dist   = (int32_t)A32(1);
     uint32_t hi_va  = A32(2);
     uint32_t method = A32(3);
-    IoHandle *ih    = findHandle(h);
+    iocLock();
+    IoHandle *ih   = findHandle(h);
+    bool     is_tr = (ih != NULL);
     if (ih && ih->vz) {
         if (hi_va) dist = (int64_t)(((uint64_t)MEM32(hi_va) << 32) | A32(1));
         int64_t np = (method == 0u) ? dist
                    : (method == 1u) ? ((int64_t)ih->pos + dist)
                    : ((int64_t)ih->vz->orig_size + dist);
         if (np < 0) {
+            iocUnlock();
             hle_set_last_error(131u);
             RET(0xFFFFFFFFu, 4);
         }
         ih->pos = (uint64_t)np;
-        if (hi_va) MEM32(hi_va) = (uint32_t)(ih->pos >> 32);
+        uint64_t cur_pos = ih->pos;
+        iocUnlock();
+        if (hi_va) MEM32(hi_va) = (uint32_t)(cur_pos >> 32);
         hle_set_last_error(0u);
-        RET((uint32_t)ih->pos, 4);
+        RET((uint32_t)cur_pos, 4);
     }
+    iocUnlock();
+
     g_orig_setfilepointer();
-    if (ih && g_eax != 0xFFFFFFFFu) {
+    if (is_tr && g_eax != 0xFFFFFFFFu) {
         uint64_t hi = hi_va ? (uint64_t)MEM32(hi_va) : 0ULL;
-        ih->pos = (uint64_t)g_eax | (hi << 32);
+        iocLock();
+        ih = findHandle(h);
+        if (ih) ih->pos = (uint64_t)g_eax | (hi << 32);
+        iocUnlock();
     }
 }
 
 static void k_CloseHandle(void) {
     bindOrigShims();
+    iocLock();
     dropHandle(A32(0));
+    iocUnlock();
     g_orig_closehandle();
 }
 
@@ -530,7 +593,9 @@ static void k_ReadFile(void) {
     uint32_t n     = A32(2);
     uint32_t pr_va = A32(3);
     uint32_t ovl   = A32(4);
-    IoHandle *ih   = findHandle(h);
+
+    iocLock();
+    IoHandle *ih = findHandle(h);
 
     if (ih && g_pool_mem && buf && pr_va && !ovl &&
         n >= g_cfg.min_read_bytes && n <= g_cfg.max_read_bytes) {
@@ -541,7 +606,12 @@ static void k_ReadFile(void) {
             if (e->valid && e->path_hash == ph && e->file_off == off && e->size == n) {
                 memcpy(buf, g_pool_mem + e->buf_off, n);
                 e->gen = ++g_pool_gen;
-                if (!ih->vz) {
+                bool need_seek = (ih->vz == NULL);
+                ih->pos += n;
+                g_hits++;
+                g_saved_bytes += n;
+                iocUnlock();
+                if (need_seek) {
                     uint32_t saved_esp = g_esp, saved_eax = g_eax;
                     PUSH32(g_esp, 1u);
                     PUSH32(g_esp, 0u);
@@ -552,10 +622,7 @@ static void k_ReadFile(void) {
                     g_esp = saved_esp;
                     g_eax = saved_eax;
                 }
-                ih->pos += n;
                 MEM32(pr_va) = n;
-                g_hits++;
-                g_saved_bytes += n;
                 if (g_cfg.on_read) g_cfg.on_read(0ULL, n, true, g_cfg.user_data);
                 RET(1, 5);
             }
@@ -566,35 +633,45 @@ static void k_ReadFile(void) {
         uint64_t req_pos = ih->pos;
         uint64_t t0      = g_cfg.on_read ? sceKernelGetProcessTimeWide() : 0ULL;
         uint32_t got     = (buf && !ovl) ? vlz4ReadFd(ih->fd, ih->vz, req_pos, buf, n) : 0u;
-        if (g_cfg.on_read) g_cfg.on_read(sceKernelGetProcessTimeWide() - t0, got, false, g_cfg.user_data);
+        uint64_t dt      = g_cfg.on_read ? (sceKernelGetProcessTimeWide() - t0) : 0ULL;
         if (got == n && buf && !ovl && n >= g_cfg.min_read_bytes && n <= g_cfg.max_read_bytes) {
             cacheInsert(ih->path_hash, req_pos, n, buf);
             g_misses++;
         }
         ih->pos += got;
+        iocUnlock();
+        if (g_cfg.on_read) g_cfg.on_read(dt, got, false, g_cfg.user_data);
         if (pr_va) MEM32(pr_va) = got;
         RET(1, 5);
     }
 
+    bool     tracked = (ih != NULL);
     uint64_t req_pos = ih ? ih->pos : 0ULL;
-    uint64_t t0      = g_cfg.on_read ? sceKernelGetProcessTimeWide() : 0ULL;
+    iocUnlock();
+
+    uint64_t t0 = g_cfg.on_read ? sceKernelGetProcessTimeWide() : 0ULL;
     g_orig_readfile();
     if (g_cfg.on_read) {
         uint32_t got = (g_eax != 0u && pr_va && !ovl) ? MEM32(pr_va) : 0u;
         g_cfg.on_read(sceKernelGetProcessTimeWide() - t0, got, false, g_cfg.user_data);
     }
 
-    if (ih) {
-        if (g_eax != 0u && pr_va && !ovl) {
-            uint32_t got = MEM32(pr_va);
-            if (got == n && buf && n >= g_cfg.min_read_bytes && n <= g_cfg.max_read_bytes) {
-                cacheInsert(ih->path_hash, req_pos, n, buf);
-                g_misses++;
+    if (tracked) {
+        iocLock();
+        ih = findHandle(h);
+        if (ih) {
+            if (g_eax != 0u && pr_va && !ovl) {
+                uint32_t got = MEM32(pr_va);
+                if (got == n && buf && n >= g_cfg.min_read_bytes && n <= g_cfg.max_read_bytes) {
+                    cacheInsert(ih->path_hash, req_pos, n, buf);
+                    g_misses++;
+                }
+                ih->pos += got;
+            } else {
+                ih->active = 0;
             }
-            ih->pos += got;
-        } else {
-            ih->active = 0;
         }
+        iocUnlock();
     }
 }
 
@@ -608,20 +685,28 @@ VrenDxVfsFile *vrenDxVfsOpen(const char *host_path) {
         return NULL;
     }
     vf->fd = fd;
+    iocLock();
     vf->vz = vlz4ProbeFd(fd, hashPath(host_path));
     if (!vf->vz) {
         off_t sz = lseek(fd, 0, SEEK_END);
         vf->raw_size = (sz > 0) ? (uint32_t)sz : 0u;
         lseek(fd, 0, SEEK_SET);
     }
+    iocUnlock();
     return vf;
 }
 
 bool vrenDxVfsReadAt(VrenDxVfsFile *f, uint64_t offset, void *dst, uint32_t len) {
     if (!f || !dst || len == 0u) return false;
-    if (f->vz) return vlz4ReadFd(f->fd, f->vz, offset, (uint8_t *)dst, len) == len;
-    if (lseek(f->fd, (off_t)offset, SEEK_SET) != (off_t)offset) return false;
-    return readExactFd(f->fd, dst, len) != 0;
+    iocLock();
+    bool ok = false;
+    if (f->vz) {
+        ok = (vlz4ReadFd(f->fd, f->vz, offset, (uint8_t *)dst, len) == len);
+    } else if (lseek(f->fd, (off_t)offset, SEEK_SET) == (off_t)offset) {
+        ok = (readExactFd(f->fd, dst, len) != 0);
+    }
+    iocUnlock();
+    return ok;
 }
 
 uint32_t vrenDxVfsSize(const VrenDxVfsFile *f) {
@@ -631,7 +716,9 @@ uint32_t vrenDxVfsSize(const VrenDxVfsFile *f) {
 
 void vrenDxVfsClose(VrenDxVfsFile *f) {
     if (!f) return;
+    iocLock();
     vlz4FreeState(f->vz);
+    iocUnlock();
     if (f->fd >= 0) close(f->fd);
     free(f);
 }

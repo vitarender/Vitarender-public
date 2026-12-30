@@ -282,8 +282,22 @@ static void g_RenderFile(void) {
 
     char host[300];
     hle_host_path(guest, host, sizeof(host));
-    char *dot = strrchr(host, '.');
-    if (dot && strlen(dot) == 4u) strcpy(dot, ".mp4");
+    char *sep1 = strrchr(host, '/');
+    char *sep2 = strrchr(host, '\\');
+    char *base = (sep1 && sep2) ? ((sep1 > sep2) ? (sep1 + 1) : (sep2 + 1))
+               : sep1 ? (sep1 + 1)
+               : sep2 ? (sep2 + 1)
+               : host;
+    char *dot = strrchr(base, '.');
+    if (dot) {
+        size_t avail = sizeof(host) - (size_t)(dot - host);
+        snprintf(dot, avail, ".mp4");
+    } else {
+        size_t len = strlen(host);
+        if (len + 4u < sizeof(host)) {
+            memcpy(host + len, ".mp4", 5u);
+        }
+    }
     char *slash = strstr(host, ":/");
     if (slash) memmove(slash + 1, slash + 2, strlen(slash + 2) + 1u);
 
