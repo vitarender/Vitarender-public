@@ -349,19 +349,35 @@ static void ovShaccRelease(const SceShaccCgSourceFile *file, const SceShaccCgCom
     (void)file; (void)opts;
 }
 
+static bool ovIsShaccLoaded(void) {
+    SceUID ids[128];
+    SceSize count = 128;
+    if (sceKernelGetModuleList(0xFF, ids, &count) < 0) return false;
+    for (SceSize i = 0; i < count; ++i) {
+        SceKernelModuleInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        if (sceKernelGetModuleInfo(ids[i], &info) >= 0 && strcmp(info.module_name, "SceShaccCg") == 0)
+            return true;
+    }
+    return false;
+}
+
 static bool ensureShaccReady(void) {
     if (g_ov.shacc_ready) return true;
-    const char *cands[3] = {
-        "ur0:data/libshacccg.suprx",
-        "ux0:data/libshacccg.suprx",
-        "app0:module/libshacccg.suprx"
-    };
-    SceUID mod = -1;
-    for (int i = 0; i < 3; ++i) {
-        mod = sceKernelLoadStartModule(cands[i], 0, NULL, 0, NULL, NULL);
-        if (mod >= 0 || mod == (SceUID)0x8002D013) break;
+    if (!ovIsShaccLoaded()) {
+        const char *cands[3] = {
+            "ur0:data/libshacccg.suprx",
+            "ux0:data/libshacccg.suprx",
+            "app0:module/libshacccg.suprx"
+        };
+        SceUID mod = -1;
+        for (int i = 0; i < 3; ++i) {
+            mod = sceKernelLoadStartModule(cands[i], 0, NULL, 0, NULL, NULL);
+            if (mod >= 0 || mod == (SceUID)0x8002D013) break;
+        }
+        if (mod < 0 && mod != (SceUID)0x8002D013) return false;
     }
-    if (mod < 0 && mod != (SceUID)0x8002D013) return false;
     (void)sceShaccCgSetDefaultAllocator(ovShaccMalloc, ovShaccFree);
     g_ov.shacc_ready = true;
     return true;
