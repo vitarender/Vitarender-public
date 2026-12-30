@@ -5,6 +5,8 @@
 #include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/pvf.h>
 
 #ifndef __ARM_PCS_VFP
@@ -88,6 +90,9 @@ static ScePvfFontId pickFont(uint32_t ch) {
     return g_font_latin ? g_font_latin : g_font_jpn;
 }
 
+static ScePvfFontId s_last_sz_font = 0;
+static float        s_last_sz_val  = -1.0f;
+
 static GdiFontSlot *curFont(void) {
     if (g_sel_font >= 0 && g_sel_font < GDI_MAX_FONTS && g_fonts[g_sel_font].used)
         return &g_fonts[g_sel_font];
@@ -124,6 +129,8 @@ static uint32_t createFontCommon(int32_t lf_height, int32_t lf_weight) {
             }
         }
         GDI_PVF_SET_SIZE(f, pvf_sz, pvf_sz);
+        s_last_sz_font = f;
+        s_last_sz_val  = pvf_sz;
         float asc = px * 0.80f, desc = px * 0.20f, adv = px * 0.55f;
         if (scePvfGetCharInfo(f, 'A', &ciA) == 0) {
             asc = ciA.glyphMetrics.horizontalBearingY64 / 64.0f + px * 0.08f;
@@ -251,6 +258,152 @@ static void g_GetGlyphIndicesW(void) {
 
 static void g_GetKerningPairs(void) { RET(0u, 3); }
 
+#define GDI_HT_CAP       16384u
+#define GDI_HT_MASK      (GDI_HT_CAP - 1u)
+#define GDI_CACHE_BYTES  (4u << 20)
+#define GDI_CACHE_MAGIC  0x31494447u /* "GDI1" */
+
+typedef struct {
+    uint32_t sz_bits;
+    uint32_t ch;
+    uint8_t  font_idx;
+    uint8_t  used;
+    uint8_t  ok;
+    uint8_t  has_bmp;
+    uint8_t  bmp_fmt;
+    uint8_t  pad[3];
+    int16_t  bw;
+    int16_t  bh;
+    int16_t  bx;
+    int16_t  by;
+    int16_t  adv;
+    int16_t  pad2;
+    uint32_t data_off;
+    uint32_t data_len;
+} GdiCacheSlot;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t data_used;
+} GdiCacheHeader;
+
+static SceUID        s_cache_uid  = -1;
+static GdiCacheSlot *s_ht         = NULL;
+static uint8_t      *s_bmp_pool   = NULL;
+static uint32_t      s_bmp_cap    = 0;
+static uint32_t      s_bmp_used   = 0;
+static uint32_t      s_ht_count   = 0;
+static int           s_cache_dirty = 0;
+static char          s_cache_path[256];
+static uint8_t       s_glyph_tmp[256u * 256u];
+
+static int ensureGlyphCache(void) {
+    if (s_ht) return 1;
+    SceUID uid = sceKernelAllocMemBlock("vren_gdi_cache",
+                                        SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                                        GDI_CACHE_BYTES, NULL);
+    if (uid < 0) return 0;
+    void *base = NULL;
+    if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) {
+        sceKernelFreeMemBlock(uid);
+        return 0;
+    }
+    size_t ht_bytes = (size_t)GDI_HT_CAP * sizeof(GdiCacheSlot);
+    memset(base, 0, ht_bytes);
+    s_cache_uid = uid;
+    s_ht        = (GdiCacheSlot *)base;
+    s_bmp_pool  = (uint8_t *)base + ht_bytes;
+    s_bmp_cap   = (uint32_t)(GDI_CACHE_BYTES - ht_bytes);
+    s_bmp_used  = 0;
+    s_ht_count  = 0;
+    return 1;
+}
+
+static uint32_t glyphHash(uint8_t font_idx, uint32_t sz_bits, uint32_t ch) {
+    uint32_t h = ch * 2654435761u;
+    h ^= (sz_bits * 2246822519u) ^ ((uint32_t)font_idx * 3266489917u);
+    h ^= h >> 15;
+    return h & GDI_HT_MASK;
+}
+
+static GdiCacheSlot *glyphLookup(uint8_t font_idx, uint32_t sz_bits, uint32_t ch, int create) {
+    if (!ensureGlyphCache()) return NULL;
+    uint32_t idx = glyphHash(font_idx, sz_bits, ch);
+    for (uint32_t probe = 0; probe < GDI_HT_CAP; ++probe) {
+        GdiCacheSlot *s = &s_ht[(idx + probe) & GDI_HT_MASK];
+        if (!s->used) {
+            if (!create || s_ht_count >= (GDI_HT_CAP * 3u) / 4u) return NULL;
+            memset(s, 0, sizeof(*s));
+            s->used     = 1;
+            s->font_idx = font_idx;
+            s->sz_bits  = sz_bits;
+            s->ch       = ch;
+            s_ht_count++;
+            return s;
+        }
+        if (s->ch == ch && s->sz_bits == sz_bits && s->font_idx == font_idx) return s;
+    }
+    return NULL;
+}
+
+void vrenDxGdiFontSetCachePath(const char *path) {
+    if (!path || !path[0]) { s_cache_path[0] = '\0'; return; }
+    strncpy(s_cache_path, path, sizeof(s_cache_path) - 1u);
+    s_cache_path[sizeof(s_cache_path) - 1u] = '\0';
+    if (!ensureGlyphCache()) return;
+
+    SceUID fd = sceIoOpen(s_cache_path, SCE_O_RDONLY, 0);
+    if (fd < 0) return;
+    GdiCacheHeader hdr;
+    if (sceIoRead(fd, &hdr, sizeof(hdr)) == (int)sizeof(hdr) &&
+        hdr.magic == GDI_CACHE_MAGIC && hdr.version == 1u &&
+        hdr.count <= (GDI_HT_CAP * 3u) / 4u && hdr.data_used <= s_bmp_cap) {
+        GdiCacheSlot rec;
+        int ok = 1;
+        for (uint32_t i = 0; i < hdr.count; ++i) {
+            if (sceIoRead(fd, &rec, sizeof(rec)) != (int)sizeof(rec)) { ok = 0; break; }
+            if (rec.has_bmp && (rec.data_off > hdr.data_used || rec.data_len > hdr.data_used - rec.data_off)) {
+                ok = 0;
+                break;
+            }
+            GdiCacheSlot *dst = glyphLookup(rec.font_idx, rec.sz_bits, rec.ch, 1);
+            if (dst) *dst = rec;
+        }
+        if (ok && hdr.data_used > 0u) {
+            if (sceIoRead(fd, s_bmp_pool, hdr.data_used) != (int)hdr.data_used) ok = 0;
+        }
+        if (ok) {
+            s_bmp_used = hdr.data_used;
+        } else {
+            memset(s_ht, 0, (size_t)GDI_HT_CAP * sizeof(GdiCacheSlot));
+            s_ht_count = 0;
+            s_bmp_used = 0;
+        }
+    }
+    sceIoClose(fd);
+    s_cache_dirty = 0;
+}
+
+void vrenDxGdiFontSaveCache(void) {
+    if (!s_cache_dirty || !s_cache_path[0] || !s_ht || s_ht_count == 0u) return;
+    SceUID fd = sceIoOpen(s_cache_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) return;
+    GdiCacheHeader hdr;
+    hdr.magic     = GDI_CACHE_MAGIC;
+    hdr.version   = 1u;
+    hdr.count     = s_ht_count;
+    hdr.data_used = s_bmp_used;
+    sceIoWrite(fd, &hdr, sizeof(hdr));
+    for (uint32_t i = 0; i < GDI_HT_CAP; ++i) {
+        if (s_ht[i].used) sceIoWrite(fd, &s_ht[i], sizeof(GdiCacheSlot));
+    }
+    if (s_bmp_used > 0u) sceIoWrite(fd, s_bmp_pool, s_bmp_used);
+    sceIoClose(fd);
+    s_cache_dirty = 0;
+}
+
 static void g_GetGlyphOutlineW(void) {
     uint32_t ch   = A32(1);
     uint32_t fmt  = A32(2) & ~GGO_GLYPH_INDEX;
@@ -265,26 +418,56 @@ static void g_GetGlyphOutlineW(void) {
         RET(0xFFFFFFFFu, 7);
     }
     float sz = fs ? fs->pvf_size : 12.0f;
-    GDI_PVF_SET_SIZE(f, sz, sz);
+    uint32_t sz_bits;
+    memcpy(&sz_bits, &sz, 4);
+    uint8_t font_idx = (f == g_font_latin) ? 0u : 1u;
 
-    ScePvfCharInfo ci;
-    if (scePvfGetCharInfo(f, (ScePvfCharCode)ch, &ci) != 0) {
-        if (scePvfGetCharInfo(f, ch == ' ' ? ' ' : '?', &ci) != 0) {
+    GdiCacheSlot *ce = glyphLookup(font_idx, sz_bits, ch, 0);
+    int bw, bh, bx, by, adv;
+    if (ce) {
+        if (!ce->ok) {
             if (gm) memset(gm, 0, 20);
             RET(0xFFFFFFFFu, 7);
         }
+        bw  = ce->bw;
+        bh  = ce->bh;
+        bx  = ce->bx;
+        by  = ce->by;
+        adv = ce->adv;
+    } else {
+        if (f != s_last_sz_font || sz != s_last_sz_val) {
+            GDI_PVF_SET_SIZE(f, sz, sz);
+            s_last_sz_font = f;
+            s_last_sz_val  = sz;
+        }
+        ScePvfCharInfo ci;
+        int ok = (scePvfGetCharInfo(f, (ScePvfCharCode)ch, &ci) == 0);
+        if (!ok) ok = (scePvfGetCharInfo(f, ch == ' ' ? ' ' : '?', &ci) == 0);
+        ce = glyphLookup(font_idx, sz_bits, ch, 1);
+        if (!ok) {
+            if (ce) { ce->ok = 0; s_cache_dirty = 1; }
+            if (gm) memset(gm, 0, 20);
+            RET(0xFFFFFFFFu, 7);
+        }
+        bw  = (ci.glyphMetrics.width64 + 63) >> 6;
+        bh  = (ci.glyphMetrics.height64 + 63) >> 6;
+        bx  = ci.glyphMetrics.horizontalBearingX64 >> 6;
+        by  = (ci.glyphMetrics.horizontalBearingY64 + 63) >> 6;
+        adv = (ci.glyphMetrics.horizontalAdvance64 + 32) >> 6;
+        if (bw < 0) bw = 0;
+        if (bh < 0) bh = 0;
+        if (bw > 256) bw = 256;
+        if (bh > 256) bh = 256;
+        if (ce) {
+            ce->ok  = 1;
+            ce->bw  = (int16_t)bw;
+            ce->bh  = (int16_t)bh;
+            ce->bx  = (int16_t)bx;
+            ce->by  = (int16_t)by;
+            ce->adv = (int16_t)adv;
+            s_cache_dirty = 1;
+        }
     }
-
-    int bw  = (ci.glyphMetrics.width64 + 63) >> 6;
-    int bh  = (ci.glyphMetrics.height64 + 63) >> 6;
-    int bx  = ci.glyphMetrics.horizontalBearingX64 >> 6;
-    int by  = (ci.glyphMetrics.horizontalBearingY64 + 63) >> 6;
-    int adv = (ci.glyphMetrics.horizontalAdvance64 + 32) >> 6;
-
-    if (bw < 0) bw = 0;
-    if (bh < 0) bh = 0;
-    if (bw > 256) bw = 256;
-    if (bh > 256) bh = 256;
 
     if (gm) {
         *(uint32_t *)(gm +  0) = (uint32_t)(bw > 0 ? bw : 1);
@@ -306,43 +489,68 @@ static void g_GetGlyphOutlineW(void) {
     if (!buf || cbuf == 0u) RET(needed, 7);
     if (cbuf < needed)      RET(0xFFFFFFFFu, 7);
 
+    if (ce && ce->has_bmp && ce->bmp_fmt == (uint8_t)fmt && ce->data_len == needed) {
+        memcpy(buf, s_bmp_pool + ce->data_off, needed);
+        RET(needed, 7);
+    }
+
     memset(buf, 0, needed);
     if (bw > 0 && bh > 0) {
-        uint8_t *tmp = (uint8_t *)calloc(1, (size_t)bw * (size_t)bh);
-        if (tmp) {
-            ScePvfUserImageBufferRec img;
-            memset(&img, 0, sizeof(img));
-            img.pixelFormat  = SCE_PVF_USERIMAGE_DIRECT8;
-            img.xPos64       = -(bx << 6);
-            img.yPos64       =  (by << 6);
-            img.rect.width   = bw;
-            img.rect.height  = bh;
-            img.bytesPerLine = bw;
-            img.buffer       = tmp;
-            scePvfGetCharGlyphImage(f, (ScePvfCharCode)ch, &img);
+        if (f != s_last_sz_font || sz != s_last_sz_val) {
+            GDI_PVF_SET_SIZE(f, sz, sz);
+            s_last_sz_font = f;
+            s_last_sz_val  = sz;
+        }
+        uint8_t *tmp = s_glyph_tmp;
+        memset(tmp, 0, (size_t)bw * (size_t)bh);
+        ScePvfUserImageBufferRec img;
+        memset(&img, 0, sizeof(img));
+        img.pixelFormat  = SCE_PVF_USERIMAGE_DIRECT8;
+        img.xPos64       = -(bx << 6);
+        img.yPos64       =  (by << 6);
+        img.rect.width   = bw;
+        img.rect.height  = bh;
+        img.bytesPerLine = bw;
+        img.buffer       = tmp;
+        scePvfGetCharGlyphImage(f, (ScePvfCharCode)ch, &img);
 
-            if (fmt == GGO_BITMAP) {
-                for (int y = 0; y < bh; ++y) {
-                    uint8_t *drow       = buf + (size_t)y * stride;
-                    const uint8_t *srow = tmp + (size_t)y * bw;
-                    for (int x = 0; x < bw; ++x) {
-                        if (srow[x] >= 128u) drow[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
-                    }
-                }
-            } else {
-                uint32_t max_lvl = (fmt == GGO_GRAY8_BITMAP) ? 64u
-                                 : (fmt == GGO_GRAY4_BITMAP) ? 16u
-                                 : (fmt == GGO_GRAY2_BITMAP) ? 4u : 64u;
-                for (int y = 0; y < bh; ++y) {
-                    uint8_t *drow       = buf + (size_t)y * stride;
-                    const uint8_t *srow = tmp + (size_t)y * bw;
-                    for (int x = 0; x < bw; ++x) {
-                        drow[x] = (uint8_t)(((uint32_t)srow[x] * max_lvl + 127u) / 255u);
-                    }
+        if (fmt == GGO_BITMAP) {
+            for (int y = 0; y < bh; ++y) {
+                uint8_t *drow       = buf + (size_t)y * stride;
+                const uint8_t *srow = tmp + (size_t)y * bw;
+                for (int x = 0; x < bw; ++x) {
+                    if (srow[x] >= 128u) drow[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
                 }
             }
-            free(tmp);
+        } else if (fmt == GGO_GRAY8_BITMAP) {
+            for (int y = 0; y < bh; ++y) {
+                uint8_t *drow       = buf + (size_t)y * stride;
+                const uint8_t *srow = tmp + (size_t)y * bw;
+                for (int x = 0; x < bw; ++x) {
+                    uint32_t t = (uint32_t)srow[x] * 64u + 127u;
+                    drow[x] = (uint8_t)((t + 1u + (t >> 8)) >> 8);
+                }
+            }
+        } else {
+            uint32_t max_lvl = (fmt == GGO_GRAY4_BITMAP) ? 16u
+                             : (fmt == GGO_GRAY2_BITMAP) ? 4u : 64u;
+            for (int y = 0; y < bh; ++y) {
+                uint8_t *drow       = buf + (size_t)y * stride;
+                const uint8_t *srow = tmp + (size_t)y * bw;
+                for (int x = 0; x < bw; ++x) {
+                    drow[x] = (uint8_t)(((uint32_t)srow[x] * max_lvl + 127u) / 255u);
+                }
+            }
         }
+    }
+    if (ce && !ce->has_bmp && needed <= s_bmp_cap - s_bmp_used) {
+        ce->data_off = s_bmp_used;
+        ce->data_len = needed;
+        ce->bmp_fmt  = (uint8_t)fmt;
+        ce->has_bmp  = 1;
+        memcpy(s_bmp_pool + s_bmp_used, buf, needed);
+        s_bmp_used += needed;
+        s_cache_dirty = 1;
     }
     RET(needed, 7);
 }

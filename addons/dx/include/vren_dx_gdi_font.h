@@ -12,6 +12,10 @@ extern "C" {
  * SelectObject / DeleteObject calls forward cleanly to win32hle_gdidc. */
 extern const win32hle_shim vren_dx_gdi_font_shims[];
 
+/* Optional persistent glyph bitmap cache (speeds up repeated GDI font boots). */
+void vrenDxGdiFontSetCachePath(const char *path);
+void vrenDxGdiFontSaveCache(void);
+
 #ifdef __cplusplus
 }
 #endif
