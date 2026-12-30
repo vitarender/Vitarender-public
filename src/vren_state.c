@@ -161,9 +161,12 @@ void vrenStateReset(uint32_t fb_w, uint32_t fb_h) {
     st->attrib_layout_dirty = true;
     st->attrib_ptr_gen      = 1u;
     st->attrib_fmt_gen      = 1u;
-    g_vren.batch_layout_valid = false;
-    g_vren.cached_vp_valid  = false;
-    g_vren.cached_fp        = NULL;
+    g_vren.batch_layout_valid  = false;
+    g_vren.cached_vp_valid     = false;
+    g_vren.cached_cli_vp_valid = false;
+    g_vren.cached_cli_vp       = NULL;
+    g_vren.cached_fp           = NULL;
+    if (g_vren.tex_bind_gen == 0u) g_vren.tex_bind_gen = 1u;
     vrenGxmInvalidateBindings();
 }
 
@@ -172,6 +175,8 @@ void vrenGxmInvalidateBindings(void) {
     g_vren.cur_fp           = NULL;
     g_vren.cur_v_ubuf_prog  = 0;
     g_vren.cur_f_ubuf_prog  = 0;
+    g_vren.cur_sampler_prog = 0;
+    g_vren.cur_sampler_gen  = 0;
     g_vren.cur_poly_mode    = 0xFFFFFFFFu;
     g_vren.cur_point_line_w = 0u;
     memset(g_vren.cur_frag_tex,   0, sizeof(g_vren.cur_frag_tex));
@@ -796,6 +801,7 @@ void glGenBuffers(GLsizei n, GLuint *buffers) {
 
 void glDeleteBuffers(GLsizei n, const GLuint *buffers) {
     if (n <= 0 || !buffers) return;
+    bool deleted_any = false;
     for (GLsizei k = 0; k < n; ++k) {
         GLuint id = buffers[k];
         if (id == 0 || id >= VREN_MAX_BUFFERS || !g_vren.buffers[id].used) continue;
@@ -804,11 +810,27 @@ void glDeleteBuffers(GLsizei n, const GLuint *buffers) {
         }
         if (g_vren.st.bound_vbo == id) g_vren.st.bound_vbo = 0;
         if (g_vren.st.bound_ibo == id) g_vren.st.bound_ibo = 0;
+        for (int i = 0; i < VREN_MAX_ATTRIBS; ++i) {
+            if (g_vren.st.attribs[i].vbo_id == id) {
+                g_vren.st.attribs[i].vbo_id  = 0;
+                g_vren.st.attribs[i].pointer = NULL;
+                if (g_vren.st.attribs[i].enabled) {
+                    g_vren.st.client_attr_mask |= (uint16_t)(1u << i);
+                }
+                g_vren.st.attrib_layout_dirty = true;
+                g_vren.st.attrib_ptr_gen++;
+                g_vren.st.attrib_fmt_gen++;
+            }
+        }
         memset(&g_vren.buffers[id], 0, sizeof(VrenBufferObj));
         g_vren.cached_vp_valid = false;
+        deleted_any            = true;
         if (g_vren.next_free_buf == 0u || id < g_vren.next_free_buf) {
             g_vren.next_free_buf = id;
         }
+    }
+    if (deleted_any) {
+        memset(g_vren.cur_stream_ptr, 0, sizeof(g_vren.cur_stream_ptr));
     }
 }
 
@@ -829,18 +851,26 @@ void glBufferData(GLenum target, GLsizeiptr size, const GLvoid *data, GLenum usa
     VrenBufferObj *b = getBoundBuffer(target);
     if (!b || size < 0) return;
 
-    if (b->data && !b->external) {
-        vrenDeferredFree(b->data);
+    if (b->data) {
+        if (!b->external) vrenDeferredFree(b->data);
+        memset(g_vren.cur_stream_ptr, 0, sizeof(g_vren.cur_stream_ptr));
     }
-    b->data     = NULL;
-    b->size     = 0;
-    b->external = false;
-    b->usage    = usage;
-    if (size == 0) return;
+    b->data            = NULL;
+    b->size            = 0;
+    b->external        = false;
+    b->usage           = usage;
+    b->last_used_scene = 0u;
+    b->last_used_frame = 0u;
+    b->cow_this_frame  = 0u;
+    if (size == 0) {
+        g_vren.cached_vp_valid = false;
+        return;
+    }
 
     void *gpu_mem = vrenAlloc((uint32_t)size, VREN_MEM_RAM);
     if (!gpu_mem) {
-        g_vren.st.last_error = GL_OUT_OF_MEMORY;
+        g_vren.st.last_error   = GL_OUT_OF_MEMORY;
+        g_vren.cached_vp_valid = false;
         return;
     }
     if (data) {
@@ -848,25 +878,70 @@ void glBufferData(GLenum target, GLsizeiptr size, const GLvoid *data, GLenum usa
     }
     b->data = gpu_mem;
     b->size = (uint32_t)size;
-    g_vren.cached_vp_valid = false;
 }
 
 void vrenBufferDataExternal(uint32_t target, void *gpu_ptr, uint32_t size) {
     VrenBufferObj *b = getBoundBuffer((GLenum)target);
     if (!b) return;
-    if (b->data && !b->external) {
-        vrenDeferredFree(b->data);
+    if (b->data) {
+        if (!b->external) vrenDeferredFree(b->data);
+        memset(g_vren.cur_stream_ptr, 0, sizeof(g_vren.cur_stream_ptr));
     }
-    b->data     = gpu_ptr;
-    b->size     = size;
-    b->external = true;
+    b->data            = gpu_ptr;
+    b->size            = size;
+    b->external        = true;
+    b->last_used_scene = 0u;
+    b->last_used_frame = 0u;
+    b->cow_this_frame  = 0u;
     if (!gpu_ptr) g_vren.cached_vp_valid = false;
 }
 
 void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid *data) {
     VrenBufferObj *b = getBoundBuffer(target);
     if (!b || !b->data || !data || offset < 0 || size <= 0) return;
-    if ((uint32_t)(offset + size) > b->size) return;
+    if ((uint32_t)offset > b->size || (uint32_t)size > b->size - (uint32_t)offset) return;
+
+    /* Protect deferred SGX543 TBDR draws from mid-scene / in-flight VBO & IBO overwrites */
+    if (!b->external && b->size > 0u) {
+        if (b->last_used_frame != g_vren.frame_index) {
+            b->cow_this_frame = 0u;
+        }
+        bool is_full       = (offset == 0 && (uint32_t)size == b->size);
+        bool in_open_scene = (g_vren.in_scene && b->last_used_scene == g_vren.scene_serial);
+        bool in_flight     = in_open_scene ||
+                             (b->last_used_frame != 0u &&
+                              (g_vren.frame_index - b->last_used_frame) < g_vren.num_buffers);
+        uint8_t cow_cap    = (b->size <= (16u << 10)) ? 255u : 16u;
+        bool want_cow      = (is_full && in_flight && b->cow_this_frame < cow_cap) ||
+                             (!is_full && in_open_scene && b->cow_this_frame < 64u &&
+                              (b->size <= (4u << 10) || (offset == 0 && b->size <= (64u << 10))));
+        if (want_cow) {
+            uint32_t min_headroom = b->size * 2u + (2u << 20);
+            if (vrenMemFree(VREN_MEM_RAM) > min_headroom) {
+                void *new_mem = vrenAlloc(b->size, VREN_MEM_RAM);
+                if (new_mem) {
+                    if ((uint32_t)offset > 0u) {
+                        vrenFastCopy(new_mem, b->data, (uint32_t)offset);
+                    }
+                    fastCopyUbuf((uint8_t *)new_mem + offset, data, (uint32_t)size);
+                    uint32_t tail_off = (uint32_t)offset + (uint32_t)size;
+                    if (tail_off < b->size) {
+                        vrenFastCopy((uint8_t *)new_mem + tail_off,
+                                     (const uint8_t *)b->data + tail_off,
+                                     b->size - tail_off);
+                    }
+                    vrenDeferredFree(b->data);
+                    b->data            = new_mem;
+                    b->cow_this_frame++;
+                    b->last_used_scene = 0u;
+                    b->last_used_frame = 0u;
+                    memset(g_vren.cur_stream_ptr, 0, sizeof(g_vren.cur_stream_ptr));
+                    return;
+                }
+            }
+        }
+    }
+
     fastCopyUbuf((uint8_t *)b->data + offset, data, (uint32_t)size);
 }
 
@@ -969,6 +1044,7 @@ void glUniform1i(GLint location, GLint v0) {
         if (u->sampler_unit != unit) {
             vrenBatchFlushIfPending();
             u->sampler_unit = unit;
+            g_vren.tex_bind_gen++;
         }
     } else if (u->total_floats >= 1u) {
         float fv = (float)v0;
@@ -1210,9 +1286,10 @@ static SceGxmVertexProgram *resolvePatchedVP(VrenProgramObj *prog,
     }
     if (prog->vp_cache[slot].valid && prog->vp_cache[slot].program) {
         SceGxmVertexProgram *old_vp = prog->vp_cache[slot].program;
-        if (g_vren.cur_vp == old_vp)    g_vren.cur_vp = NULL;
-        if (g_vren.cached_vp == old_vp) { g_vren.cached_vp = NULL; g_vren.cached_vp_valid = false; }
-        if (g_vren.batch_vp == old_vp)  { g_vren.batch_vp  = NULL; }
+        if (g_vren.cur_vp == old_vp)        g_vren.cur_vp = NULL;
+        if (g_vren.cached_vp == old_vp)     { g_vren.cached_vp = NULL; g_vren.cached_vp_valid = false; }
+        if (g_vren.cached_cli_vp == old_vp) { g_vren.cached_cli_vp = NULL; g_vren.cached_cli_vp_valid = false; }
+        if (g_vren.batch_vp == old_vp)      { g_vren.batch_vp  = NULL; }
         vrenDeferredReleaseVP(old_vp);
     }
     prog->vp_cache[slot].valid       = true;
@@ -1316,6 +1393,11 @@ static inline void bindProgramUniformsAndSamplers(GLuint pid, VrenProgramObj *pr
         g_vren.cur_f_ubuf_prog = pid;
     }
 
+    if (prog->sampler_count == 0u) return;
+    if (g_vren.cur_sampler_prog == pid && g_vren.cur_sampler_gen == g_vren.tex_bind_gen) {
+        return;
+    }
+
     for (uint32_t i = 0; i < prog->sampler_count; ++i) {
         VrenUniformSlot *u = &prog->uniforms[prog->sampler_slots[i]];
         uint32_t unit = (u->sampler_unit >= 0 && u->sampler_unit < VREN_MAX_TEX_UNITS)
@@ -1350,6 +1432,8 @@ static inline void bindProgramUniformsAndSamplers(GLuint pid, VrenProgramObj *pr
             sceGxmSetFragmentTexture(ctx, u->res_index, gxm_tex);
         }
     }
+    g_vren.cur_sampler_prog = pid;
+    g_vren.cur_sampler_gen  = g_vren.tex_bind_gen;
 }
 
 static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_gpu,
@@ -1385,13 +1469,61 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
         stream_count = g_vren.cached_stream_count;
         bool ok = true;
         for (uint32_t s = 0; s < stream_count; ++s) {
-            void *bdata = g_vren.buffers[g_vren.cached_stream_vbo[s]].data;
-            if (!bdata) { ok = false; break; }
-            stream_ptrs[s] = (const uint8_t *)bdata + g_vren.cached_stream_base_off[s]
+            VrenBufferObj *vb = &g_vren.buffers[g_vren.cached_stream_vbo[s]];
+            if (!vb->data) { ok = false; break; }
+            if (vb->last_used_frame != g_vren.frame_index) {
+                vb->last_used_frame = g_vren.frame_index;
+                vb->cow_this_frame  = 0u;
+            }
+            vb->last_used_scene = g_vren.scene_serial;
+            stream_ptrs[s] = (const uint8_t *)vb->data + g_vren.cached_stream_base_off[s]
                            + (size_t)client_first * g_vren.cached_stream_stride[s];
         }
         if (ok) {
             vp = g_vren.cached_vp;
+        }
+    } else if (g_vren.st.client_attr_mask != 0u && client_count > 0u &&
+               g_vren.cached_cli_vp_valid &&
+               g_vren.cached_cli_vp_prog == pid &&
+               g_vren.cached_cli_vp_idx_src == (uint8_t)idx_src &&
+               g_vren.cached_cli_fmt_gen == g_vren.st.attrib_fmt_gen) {
+        /* Client-array fast path: verify relative attribute offsets, stage streams, and reuse cached VP */
+        uint32_t  sc = g_vren.cached_cli_stream_count;
+        uintptr_t lead_ptrs[SCE_GXM_MAX_VERTEX_STREAMS];
+        bool ok = (sc > 0u && sc <= SCE_GXM_MAX_VERTEX_STREAMS);
+        for (uint32_t s = 0; ok && s < sc; ++s) {
+            uintptr_t bp = (uintptr_t)g_vren.st.attribs[g_vren.cached_cli_stream_lead_loc[s]].pointer;
+            if (!bp) { ok = false; break; }
+            for (uint32_t p = 0; p < s; ++p) {
+                if (g_vren.cached_cli_stream_stride[p] == g_vren.cached_cli_stream_stride[s] &&
+                    bp >= lead_ptrs[p] && (bp - lead_ptrs[p]) < g_vren.cached_cli_stream_stride[p]) {
+                    ok = false;
+                    break;
+                }
+            }
+            lead_ptrs[s] = bp;
+        }
+        for (uint32_t k = 0; ok && k < g_vren.cached_cli_attr_count; ++k) {
+            uint32_t  loc = g_vren.cached_cli_attr_loc[k];
+            uint32_t  s   = g_vren.cached_cli_attr_stream[k];
+            uintptr_t ptr = (uintptr_t)g_vren.st.attribs[loc].pointer;
+            if (ptr < lead_ptrs[s] || (ptr - lead_ptrs[s]) != g_vren.cached_cli_attr_off[k]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            for (uint32_t s = 0; s < sc; ++s) {
+                uint32_t stride = g_vren.cached_cli_stream_stride[s];
+                uint32_t bytes  = client_count * stride;
+                void *staged = vrenAllocScratch(bytes, 16u);
+                if (!staged) return;
+                fastCopyUbuf(staged, (const uint8_t *)lead_ptrs[s] + (size_t)client_first * stride, bytes);
+                stream_ptrs[s] = staged;
+            }
+            stream_count           = sc;
+            g_vren.cached_vp_valid = false;
+            vp                     = g_vren.cached_cli_vp;
         }
     }
 
@@ -1401,8 +1533,11 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
         uint32_t              stream_vbo[SCE_GXM_MAX_VERTEX_STREAMS];
         uintptr_t             stream_base_off[SCE_GXM_MAX_VERTEX_STREAMS];
         uintptr_t             stream_cpu_base[SCE_GXM_MAX_VERTEX_STREAMS];
+        uint8_t               stream_lead_loc[SCE_GXM_MAX_VERTEX_STREAMS];
+        uint8_t               attr_locs[SCE_GXM_MAX_VERTEX_ATTRIBUTES];
         uint32_t              attr_count = 0;
         bool                  vbo_only   = true;
+        bool                  all_client = true;
         stream_count = 0;
 
         for (uint32_t i = 0; i < prog->reflected_attr_count && attr_count < SCE_GXM_MAX_VERTEX_ATTRIBUTES; ++i) {
@@ -1412,7 +1547,15 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
             VrenAttribState *as = &g_vren.st.attribs[loc];
             uint32_t stride = as->eff_stride;
 
-            if (as->vbo_id != 0 && as->vbo_id < VREN_MAX_BUFFERS && g_vren.buffers[as->vbo_id].data) {
+            if (as->vbo_id != 0) {
+                all_client = false;
+                if (as->vbo_id >= VREN_MAX_BUFFERS || !g_vren.buffers[as->vbo_id].data) return;
+                VrenBufferObj *vb = &g_vren.buffers[as->vbo_id];
+                if (vb->last_used_frame != g_vren.frame_index) {
+                    vb->last_used_frame = g_vren.frame_index;
+                    vb->cow_this_frame  = 0u;
+                }
+                vb->last_used_scene = g_vren.scene_serial;
                 uintptr_t raw_off = (uintptr_t)as->pointer;
                 int found_stream = -1;
                 for (uint32_t s = 0; s < stream_count; ++s) {
@@ -1432,21 +1575,22 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
                     streams[sidx].indexSource = (uint16_t)idx_src;
                     if (raw_off < 256u) {
                         stream_base_off[sidx]    = 0;
-                        stream_ptrs[sidx]        = (const uint8_t *)g_vren.buffers[as->vbo_id].data + (size_t)client_first * stride;
+                        stream_ptrs[sidx]        = (const uint8_t *)vb->data + (size_t)client_first * stride;
                         attrs[attr_count].offset = (uint16_t)raw_off;
                     } else {
                         stream_base_off[sidx]    = raw_off;
-                        stream_ptrs[sidx]        = (const uint8_t *)g_vren.buffers[as->vbo_id].data + raw_off + (size_t)client_first * stride;
+                        stream_ptrs[sidx]        = (const uint8_t *)vb->data + raw_off + (size_t)client_first * stride;
                         attrs[attr_count].offset = 0;
                     }
                     stream_vbo[sidx]      = as->vbo_id;
                     stream_cpu_base[sidx] = 0;
+                    stream_lead_loc[sidx] = (uint8_t)loc;
                     attrs[attr_count].streamIndex = (uint16_t)sidx;
                 }
             } else {
                 /* Client-side array: coalesce interleaved attributes sharing one struct into a single scratch copy */
                 vbo_only = false;
-                if (!as->pointer) return;
+                if (!as->pointer || client_count == 0u) return;
                 uintptr_t ptr_val = (uintptr_t)as->pointer;
                 int found_stream = -1;
                 for (uint32_t s = 0; s < stream_count; ++s) {
@@ -1473,11 +1617,13 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
                     stream_ptrs[sidx]         = staged;
                     stream_vbo[sidx]          = 0;
                     stream_cpu_base[sidx]     = ptr_val;
+                    stream_lead_loc[sidx]     = (uint8_t)loc;
                     attrs[attr_count].streamIndex = (uint16_t)sidx;
                     attrs[attr_count].offset      = 0;
                 }
             }
 
+            attr_locs[attr_count]            = (uint8_t)loc;
             attrs[attr_count].format         = as->gxm_fmt;
             attrs[attr_count].componentCount = (uint8_t)as->size;
             attrs[attr_count].regIndex       = prog->reflected_attrs[i].reg_index;
@@ -1501,6 +1647,24 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
             g_vren.st.attrib_layout_dirty = false;
         } else {
             g_vren.cached_vp_valid = false;
+            if (all_client && stream_count > 0 && attr_count > 0) {
+                g_vren.cached_cli_vp_valid     = true;
+                g_vren.cached_cli_vp_prog      = pid;
+                g_vren.cached_cli_vp_idx_src   = (uint8_t)idx_src;
+                g_vren.cached_cli_fmt_gen      = g_vren.st.attrib_fmt_gen;
+                g_vren.cached_cli_vp           = vp;
+                g_vren.cached_cli_stream_count = stream_count;
+                for (uint32_t s = 0; s < stream_count; ++s) {
+                    g_vren.cached_cli_stream_stride[s]   = streams[s].stride;
+                    g_vren.cached_cli_stream_lead_loc[s] = stream_lead_loc[s];
+                }
+                g_vren.cached_cli_attr_count = (uint8_t)attr_count;
+                for (uint32_t k = 0; k < attr_count; ++k) {
+                    g_vren.cached_cli_attr_loc[k]    = attr_locs[k];
+                    g_vren.cached_cli_attr_stream[k] = (uint8_t)attrs[k].streamIndex;
+                    g_vren.cached_cli_attr_off[k]    = attrs[k].offset;
+                }
+            }
         }
     }
 
@@ -1655,6 +1819,7 @@ void vrenBatchShutdown(void) {
     g_vren.ffp_batch_pending  = false;
     g_vren.ffp_flush_fn       = NULL;
     g_vren.batch_layout_valid = false;
+    g_vren.batch_idx_kind     = 0u;
     g_vren.batch_idx_count    = 0u;
     g_vren.batch_vtx_count    = 0u;
     g_vren.batch_vp           = NULL;
@@ -1675,12 +1840,14 @@ void vrenFlushBatch(void) {
     uint32_t nvtx   = g_vren.batch_vtx_count;
     uint32_t stride = g_vren.batch_stride;
     uint16_t mask   = g_vren.batch_attr_mask;
+    uint8_t  ikind  = g_vren.batch_idx_kind;
     GLuint   bprog  = g_vren.batch_prog;
 
+    g_vren.batch_idx_kind  = 0u;
     g_vren.batch_idx_count = 0u;
     g_vren.batch_vtx_count = 0u;
 
-    if (!g_vren.batch_verts || !g_vren.batch_indices || bprog == 0 || nvtx == 0u) return;
+    if (!g_vren.batch_verts || (ikind == 0u && !g_vren.batch_indices) || bprog == 0 || nvtx == 0u) return;
     if (bprog >= VREN_MAX_PROGRAMS || !g_vren.programs[bprog].linked) return;
     if (g_vren.st.cull_enabled && g_vren.st.cull_mode == GL_FRONT_AND_BACK &&
         (g_vren.in_splash || g_vren.ov.cull_override != 1)) return;
@@ -1691,13 +1858,28 @@ void vrenFlushBatch(void) {
         vrenStateApplyToGxm();
     }
 
-    uint32_t vbytes = VREN_ALIGN_UP(nvtx * stride, 16u);
-    uint32_t ibytes = nidx * sizeof(uint16_t);
-    uint8_t *staged = (uint8_t *)vrenAllocScratch(vbytes + ibytes, 16u);
-    if (!staged) return;
-    uint16_t *gpu_idx = (uint16_t *)(staged + vbytes);
-    fastCopyUbuf(staged,  g_vren.batch_verts,   nvtx * stride);
-    fastCopyUbuf(gpu_idx, g_vren.batch_indices, ibytes);
+    uint32_t        vbytes  = VREN_ALIGN_UP(nvtx * stride, 16u);
+    uint8_t        *staged  = NULL;
+    const uint16_t *gpu_idx = NULL;
+    if (ikind == 1u && g_vren.seq_idx_u16) {
+        staged = (uint8_t *)vrenAllocScratch(vbytes, 16u);
+        if (!staged) return;
+        fastCopyUbuf(staged, g_vren.batch_verts, nvtx * stride);
+        gpu_idx = g_vren.seq_idx_u16;
+    } else if (ikind == 2u && g_vren.seq_quad_idx_u16) {
+        staged = (uint8_t *)vrenAllocScratch(vbytes, 16u);
+        if (!staged) return;
+        fastCopyUbuf(staged, g_vren.batch_verts, nvtx * stride);
+        gpu_idx = g_vren.seq_quad_idx_u16;
+    } else {
+        uint32_t ibytes = nidx * sizeof(uint16_t);
+        staged = (uint8_t *)vrenAllocScratch(vbytes + ibytes, 16u);
+        if (!staged) return;
+        uint16_t *dst_idx = (uint16_t *)(staged + vbytes);
+        fastCopyUbuf(staged,  g_vren.batch_verts,   nvtx * stride);
+        fastCopyUbuf(dst_idx, g_vren.batch_indices, ibytes);
+        gpu_idx = dst_idx;
+    }
 
     VrenProgramObj *prog = &g_vren.programs[bprog];
 
@@ -1819,17 +2001,7 @@ void vrenFlushBatch(void) {
     }
 }
 
-static bool tryBatchDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    if (!g_vren.batch_enabled || count < 3) return false;
-    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) return false;
-
-    GLuint pid = g_vren.st.active_program;
-    if (pid == 0 || pid >= VREN_MAX_PROGRAMS || !g_vren.programs[pid].linked) return false;
-
-    uint32_t nv   = (uint32_t)count;
-    uint32_t nidx = (mode == GL_TRIANGLES) ? nv : ((nv - 2u) * 3u);
-    if (nv > VREN_BATCH_MAX_VERTS || nidx > VREN_BATCH_MAX_INDICES) return false;
-
+static bool ensureBatchClientLayout(GLuint pid, uint32_t *out_stride, uintptr_t *out_min_ptr) {
     if (!g_vren.batch_verts) {
         g_vren.batch_verts   = (uint8_t *)malloc(VREN_BATCH_MAX_VERTS * VREN_BATCH_MAX_STRIDE);
         g_vren.batch_indices = (uint16_t *)malloc(VREN_BATCH_MAX_INDICES * sizeof(uint16_t));
@@ -1839,135 +2011,126 @@ static bool tryBatchDrawArrays(GLenum mode, GLint first, GLsizei count) {
         }
     }
 
-    uint32_t  stride      = 0u;
-    uintptr_t min_ptr     = 0u;
-    uint16_t  amask       = 0u;
-    bool      layout_same = false;
-
     /* O(1) fast path: program and client-array attribute pointers/formats are unchanged */
     if (g_vren.batch_layout_valid &&
         g_vren.batch_prog == pid &&
         g_vren.batch_ptr_gen == g_vren.st.attrib_ptr_gen) {
-        stride      = g_vren.batch_stride;
-        min_ptr     = g_vren.batch_min_ptr;
-        amask       = g_vren.batch_attr_mask;
+        *out_stride  = g_vren.batch_stride;
+        *out_min_ptr = g_vren.batch_min_ptr;
+        return true;
+    }
+
+    VrenProgramObj *prog   = &g_vren.programs[pid];
+    uint32_t        rcount = prog->reflected_attr_count;
+    uintptr_t       min_ptr = UINTPTR_MAX;
+    uint32_t        stride  = 0u;
+    uint16_t        amask   = 0u;
+    bool            layout_same = false;
+
+    /* Fast pointer-shift path: same program, formats, strides & VBO=0, only pointers moved */
+    if (g_vren.batch_layout_valid &&
+        g_vren.batch_prog == pid &&
+        g_vren.batch_fmt_gen == g_vren.st.attrib_fmt_gen) {
+        stride = g_vren.batch_stride;
+        amask  = g_vren.batch_attr_mask;
+        for (uint32_t i = 0u; i < rcount; ++i) {
+            uint32_t loc = prog->reflected_attrs[i].loc;
+            if (!(amask & (uint16_t)(1u << loc))) continue;
+            const void *ptr = g_vren.st.attribs[loc].pointer;
+            if (!ptr) return false;
+            uintptr_t p = (uintptr_t)ptr;
+            if (p < min_ptr) min_ptr = p;
+        }
+        if (min_ptr == UINTPTR_MAX) return false;
         layout_same = true;
-    } else {
-        VrenProgramObj *prog = &g_vren.programs[pid];
-        uint32_t rcount = prog->reflected_attr_count;
-        min_ptr = UINTPTR_MAX;
-
-        /* Fast pointer-shift path: same program, formats, strides & VBO=0, only pointers moved */
-        if (g_vren.batch_layout_valid &&
-            g_vren.batch_prog == pid &&
-            g_vren.batch_fmt_gen == g_vren.st.attrib_fmt_gen) {
-            stride = g_vren.batch_stride;
-            amask  = g_vren.batch_attr_mask;
-            for (uint32_t i = 0u; i < rcount; ++i) {
-                uint32_t loc = prog->reflected_attrs[i].loc;
-                if (!(amask & (uint16_t)(1u << loc))) continue;
-                const void *ptr = g_vren.st.attribs[loc].pointer;
-                if (!ptr) return false;
-                uintptr_t p = (uintptr_t)ptr;
-                if (p < min_ptr) min_ptr = p;
-            }
-            if (min_ptr == UINTPTR_MAX) return false;
-            layout_same = true;
-            for (uint32_t i = 0u; i < rcount; ++i) {
-                uint32_t loc = prog->reflected_attrs[i].loc;
-                if (!(amask & (uint16_t)(1u << loc))) continue;
-                if ((uintptr_t)g_vren.st.attribs[loc].pointer - min_ptr != g_vren.batch_attr_off[loc]) {
-                    layout_same = false;
-                    break;
-                }
-            }
-            if (layout_same) {
-                g_vren.batch_min_ptr = min_ptr;
-                g_vren.batch_ptr_gen = g_vren.st.attrib_ptr_gen;
+        for (uint32_t i = 0u; i < rcount; ++i) {
+            uint32_t loc = prog->reflected_attrs[i].loc;
+            if (!(amask & (uint16_t)(1u << loc))) continue;
+            if ((uintptr_t)g_vren.st.attribs[loc].pointer - min_ptr != g_vren.batch_attr_off[loc]) {
+                layout_same = false;
+                break;
             }
         }
-
-        if (!layout_same) {
-            stride  = 0u;
-            min_ptr = UINTPTR_MAX;
-            amask   = 0u;
-            for (uint32_t i = 0u; i < rcount; ++i) {
-                uint32_t loc = prog->reflected_attrs[i].loc;
-                const VrenAttribState *a = &g_vren.st.attribs[loc];
-                if (!a->enabled) continue;
-                if (a->vbo_id != 0u || !a->pointer) return false;
-                if (stride != 0u && a->eff_stride != stride) return false;
-                stride = a->eff_stride;
-                uintptr_t p = (uintptr_t)a->pointer;
-                if (p < min_ptr) min_ptr = p;
-                amask |= (uint16_t)(1u << loc);
-            }
-            if (amask == 0u || stride == 0u || stride > VREN_BATCH_MAX_STRIDE || (stride & 3u) != 0u) {
-                return false;
-            }
-
-            uint8_t   asize[VREN_MAX_ATTRIBS];
-            uint16_t  aoff[VREN_MAX_ATTRIBS];
-            GLenum    atype[VREN_MAX_ATTRIBS];
-            GLboolean anorm[VREN_MAX_ATTRIBS];
-            bool cmp = (g_vren.batch_layout_valid &&
-                        g_vren.batch_prog == pid &&
-                        g_vren.batch_stride == stride &&
-                        g_vren.batch_attr_mask == amask);
-            for (uint32_t i = 0u; i < rcount; ++i) {
-                uint32_t loc = prog->reflected_attrs[i].loc;
-                if (!(amask & (uint16_t)(1u << loc))) continue;
-                const VrenAttribState *a = &g_vren.st.attribs[loc];
-                uintptr_t off = (uintptr_t)a->pointer - min_ptr;
-                uint32_t  ab  = (uint32_t)a->size * glTypeSize(a->type);
-                if (off + ab > stride) return false;
-                asize[loc] = (uint8_t)a->size;
-                aoff[loc]  = (uint16_t)off;
-                atype[loc] = a->type;
-                anorm[loc] = a->normalized;
-                if (cmp && (g_vren.batch_attr_size[loc] != asize[loc] ||
-                            g_vren.batch_attr_off[loc]  != aoff[loc]  ||
-                            g_vren.batch_attr_type[loc] != atype[loc] ||
-                            g_vren.batch_attr_norm[loc] != anorm[loc])) {
-                    cmp = false;
-                }
-            }
-            layout_same = cmp;
-
-            if (!layout_same) {
-                if (g_vren.batch_idx_count != 0u) {
-                    vrenFlushBatch();
-                }
-                g_vren.batch_prog      = pid;
-                g_vren.batch_stride    = stride;
-                g_vren.batch_attr_mask = amask;
-                for (uint32_t i = 0u; i < rcount; ++i) {
-                    uint32_t loc = prog->reflected_attrs[i].loc;
-                    if (!(amask & (uint16_t)(1u << loc))) continue;
-                    g_vren.batch_attr_size[loc] = asize[loc];
-                    g_vren.batch_attr_off[loc]  = aoff[loc];
-                    g_vren.batch_attr_type[loc] = atype[loc];
-                    g_vren.batch_attr_norm[loc] = anorm[loc];
-                }
-            }
-            g_vren.batch_min_ptr      = min_ptr;
-            g_vren.batch_ptr_gen      = g_vren.st.attrib_ptr_gen;
-            g_vren.batch_fmt_gen      = g_vren.st.attrib_fmt_gen;
-            g_vren.batch_layout_valid = true;
+        if (layout_same) {
+            g_vren.batch_min_ptr = min_ptr;
+            g_vren.batch_ptr_gen = g_vren.st.attrib_ptr_gen;
+            *out_stride          = stride;
+            *out_min_ptr         = min_ptr;
+            return true;
         }
     }
 
-    if (g_vren.batch_idx_count != 0u &&
-        (g_vren.batch_vtx_count + nv > VREN_BATCH_MAX_VERTS ||
-         g_vren.batch_idx_count + nidx > VREN_BATCH_MAX_INDICES)) {
-        vrenFlushBatch();
+    stride  = 0u;
+    min_ptr = UINTPTR_MAX;
+    amask   = 0u;
+    for (uint32_t i = 0u; i < rcount; ++i) {
+        uint32_t loc = prog->reflected_attrs[i].loc;
+        const VrenAttribState *a = &g_vren.st.attribs[loc];
+        if (!a->enabled) continue;
+        if (a->vbo_id != 0u || !a->pointer) return false;
+        if (stride != 0u && a->eff_stride != stride) return false;
+        stride = a->eff_stride;
+        uintptr_t p = (uintptr_t)a->pointer;
+        if (p < min_ptr) min_ptr = p;
+        amask |= (uint16_t)(1u << loc);
+    }
+    if (amask == 0u || stride == 0u || stride > VREN_BATCH_MAX_STRIDE || (stride & 3u) != 0u) {
+        return false;
     }
 
-    uint32_t       base_v  = g_vren.batch_vtx_count;
-    uint8_t       *dst_vtx = g_vren.batch_verts + (size_t)base_v * stride;
-    const uint8_t *src_vtx = (const uint8_t *)min_ptr + (size_t)first * stride;
-    size_t         vbytes  = (size_t)nv * stride;
+    uint8_t   asize[VREN_MAX_ATTRIBS];
+    uint16_t  aoff[VREN_MAX_ATTRIBS];
+    GLenum    atype[VREN_MAX_ATTRIBS];
+    GLboolean anorm[VREN_MAX_ATTRIBS];
+    bool cmp = (g_vren.batch_layout_valid &&
+                g_vren.batch_prog == pid &&
+                g_vren.batch_stride == stride &&
+                g_vren.batch_attr_mask == amask);
+    for (uint32_t i = 0u; i < rcount; ++i) {
+        uint32_t loc = prog->reflected_attrs[i].loc;
+        if (!(amask & (uint16_t)(1u << loc))) continue;
+        const VrenAttribState *a = &g_vren.st.attribs[loc];
+        uintptr_t off = (uintptr_t)a->pointer - min_ptr;
+        uint32_t  ab  = (uint32_t)a->size * glTypeSize(a->type);
+        if (off + ab > stride) return false;
+        asize[loc] = (uint8_t)a->size;
+        aoff[loc]  = (uint16_t)off;
+        atype[loc] = a->type;
+        anorm[loc] = a->normalized;
+        if (cmp && (g_vren.batch_attr_size[loc] != asize[loc] ||
+                    g_vren.batch_attr_off[loc]  != aoff[loc]  ||
+                    g_vren.batch_attr_type[loc] != atype[loc] ||
+                    g_vren.batch_attr_norm[loc] != anorm[loc])) {
+            cmp = false;
+        }
+    }
 
+    if (!cmp) {
+        if (g_vren.batch_idx_count != 0u) {
+            vrenFlushBatch();
+        }
+        g_vren.batch_prog      = pid;
+        g_vren.batch_stride    = stride;
+        g_vren.batch_attr_mask = amask;
+        for (uint32_t i = 0u; i < rcount; ++i) {
+            uint32_t loc = prog->reflected_attrs[i].loc;
+            if (!(amask & (uint16_t)(1u << loc))) continue;
+            g_vren.batch_attr_size[loc] = asize[loc];
+            g_vren.batch_attr_off[loc]  = aoff[loc];
+            g_vren.batch_attr_type[loc] = atype[loc];
+            g_vren.batch_attr_norm[loc] = anorm[loc];
+        }
+    }
+    g_vren.batch_min_ptr      = min_ptr;
+    g_vren.batch_ptr_gen      = g_vren.st.attrib_ptr_gen;
+    g_vren.batch_fmt_gen      = g_vren.st.attrib_fmt_gen;
+    g_vren.batch_layout_valid = true;
+    *out_stride               = stride;
+    *out_min_ptr              = min_ptr;
+    return true;
+}
+
+static inline void copyBatchVerts(uint8_t *dst_vtx, const uint8_t *src_vtx, size_t vbytes) {
     if (vbytes == 96u) {
         uint8x16_t q0 = vld1q_u8(src_vtx +  0), q1 = vld1q_u8(src_vtx + 16), q2 = vld1q_u8(src_vtx + 32);
         uint8x16_t q3 = vld1q_u8(src_vtx + 48), q4 = vld1q_u8(src_vtx + 64), q5 = vld1q_u8(src_vtx + 80);
@@ -1991,30 +2154,179 @@ static bool tryBatchDrawArrays(GLenum mode, GLint first, GLsizei count) {
     } else {
         vrenFastCopy(dst_vtx, src_vtx, vbytes);
     }
+}
 
-    uint16_t *o = g_vren.batch_indices + g_vren.batch_idx_count;
-    uint16_t  v = (uint16_t)base_v;
-    if (nv == 4u && mode != GL_TRIANGLES) {
-        if (mode == GL_TRIANGLE_STRIP) {
-            o[0] = v;                  o[1] = (uint16_t)(v + 1u); o[2] = (uint16_t)(v + 2u);
-            o[3] = (uint16_t)(v + 2u); o[4] = (uint16_t)(v + 1u); o[5] = (uint16_t)(v + 3u);
+static inline void demoteBatchIndicesToCustom(void) {
+    if (g_vren.batch_idx_count > 0u) {
+        if (g_vren.batch_idx_kind == 1u && g_vren.seq_idx_u16) {
+            memcpy(g_vren.batch_indices, g_vren.seq_idx_u16, g_vren.batch_idx_count * sizeof(uint16_t));
+        } else if (g_vren.batch_idx_kind == 2u && g_vren.seq_quad_idx_u16) {
+            memcpy(g_vren.batch_indices, g_vren.seq_quad_idx_u16, g_vren.batch_idx_count * sizeof(uint16_t));
+        }
+    }
+    g_vren.batch_idx_kind = 0u;
+}
+
+static bool tryBatchDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    if (!g_vren.batch_enabled || count < 3) return false;
+    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) return false;
+
+    GLuint pid = g_vren.st.active_program;
+    if (pid == 0 || pid >= VREN_MAX_PROGRAMS || !g_vren.programs[pid].linked) return false;
+
+    uint32_t nv   = (uint32_t)count;
+    uint32_t nidx = (mode == GL_TRIANGLES) ? nv : ((nv - 2u) * 3u);
+    if (nv > VREN_BATCH_MAX_VERTS || nidx > VREN_BATCH_MAX_INDICES) return false;
+
+    uint32_t  stride  = 0u;
+    uintptr_t min_ptr = 0u;
+    if (!ensureBatchClientLayout(pid, &stride, &min_ptr)) return false;
+
+    if (g_vren.batch_idx_count != 0u &&
+        (g_vren.batch_vtx_count + nv > VREN_BATCH_MAX_VERTS ||
+         g_vren.batch_idx_count + nidx > VREN_BATCH_MAX_INDICES)) {
+        vrenFlushBatch();
+    }
+
+    uint32_t base_v = g_vren.batch_vtx_count;
+    copyBatchVerts(g_vren.batch_verts + (size_t)base_v * stride,
+                   (const uint8_t *)min_ptr + (size_t)first * stride,
+                   (size_t)nv * stride);
+
+    uint8_t want_kind = 0u;
+    if (mode == GL_TRIANGLES && g_vren.seq_idx_u16) {
+        want_kind = 1u;
+    } else if (mode == GL_TRIANGLE_STRIP && nv == 4u && g_vren.seq_quad_idx_u16) {
+        want_kind = 2u;
+    }
+
+    if (base_v == 0u) {
+        g_vren.batch_idx_kind = want_kind;
+    } else if (g_vren.batch_idx_kind != 0u && g_vren.batch_idx_kind != want_kind) {
+        demoteBatchIndicesToCustom();
+    }
+
+    if (g_vren.batch_idx_kind == 0u) {
+        uint16_t *o = g_vren.batch_indices + g_vren.batch_idx_count;
+        uint16_t  v = (uint16_t)base_v;
+        if (nv == 4u && mode != GL_TRIANGLES) {
+            if (mode == GL_TRIANGLE_STRIP) {
+                o[0] = v;                  o[1] = (uint16_t)(v + 1u); o[2] = (uint16_t)(v + 2u);
+                o[3] = (uint16_t)(v + 2u); o[4] = (uint16_t)(v + 1u); o[5] = (uint16_t)(v + 3u);
+            } else { /* GL_TRIANGLE_FAN */
+                o[0] = v; o[1] = (uint16_t)(v + 1u); o[2] = (uint16_t)(v + 2u);
+                o[3] = v; o[4] = (uint16_t)(v + 2u); o[5] = (uint16_t)(v + 3u);
+            }
+        } else if (mode == GL_TRIANGLES) {
+            for (uint32_t i = 0u; i < nv; ++i) o[i] = (uint16_t)(v + i);
+        } else if (mode == GL_TRIANGLE_STRIP) {
+            for (uint32_t i = 0u; i < nv - 2u; ++i, o += 3) {
+                o[0] = (uint16_t)(v + i + (i & 1u));
+                o[1] = (uint16_t)(v + i + 1u - (i & 1u));
+                o[2] = (uint16_t)(v + i + 2u);
+            }
         } else { /* GL_TRIANGLE_FAN */
-            o[0] = v; o[1] = (uint16_t)(v + 1u); o[2] = (uint16_t)(v + 2u);
-            o[3] = v; o[4] = (uint16_t)(v + 2u); o[5] = (uint16_t)(v + 3u);
+            for (uint32_t i = 0u; i < nv - 2u; ++i, o += 3) {
+                o[0] = v;
+                o[1] = (uint16_t)(v + i + 1u);
+                o[2] = (uint16_t)(v + i + 2u);
+            }
         }
-    } else if (mode == GL_TRIANGLES) {
-        for (uint32_t i = 0u; i < nv; ++i) o[i] = (uint16_t)(v + i);
-    } else if (mode == GL_TRIANGLE_STRIP) {
-        for (uint32_t i = 0u; i < nv - 2u; ++i, o += 3) {
-            o[0] = (uint16_t)(v + i + (i & 1u));
-            o[1] = (uint16_t)(v + i + 1u - (i & 1u));
-            o[2] = (uint16_t)(v + i + 2u);
+    }
+
+    g_vren.batch_vtx_count += nv;
+    g_vren.batch_idx_count += nidx;
+    return true;
+}
+
+static bool tryBatchDrawElements(GLenum mode, GLsizei count, GLenum type, const void *src_idx) {
+    if (!g_vren.batch_enabled || count < 3 || count > 96 || !src_idx) return false;
+    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) return false;
+    if (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_BYTE) return false;
+
+    GLuint pid = g_vren.st.active_program;
+    if (pid == 0 || pid >= VREN_MAX_PROGRAMS || !g_vren.programs[pid].linked) return false;
+
+    uint32_t icnt  = (uint32_t)count;
+    uint32_t min_i = 0xFFFFFFFFu;
+    uint32_t max_i = 0u;
+    if (type == GL_UNSIGNED_SHORT) {
+        const uint16_t *p16 = (const uint16_t *)src_idx;
+        for (uint32_t i = 0u; i < icnt; ++i) {
+            uint32_t v = p16[i];
+            if (v < min_i) min_i = v;
+            if (v > max_i) max_i = v;
         }
-    } else { /* GL_TRIANGLE_FAN */
-        for (uint32_t i = 0u; i < nv - 2u; ++i, o += 3) {
-            o[0] = v;
-            o[1] = (uint16_t)(v + i + 1u);
-            o[2] = (uint16_t)(v + i + 2u);
+    } else {
+        const uint8_t *p8 = (const uint8_t *)src_idx;
+        for (uint32_t i = 0u; i < icnt; ++i) {
+            uint32_t v = p8[i];
+            if (v < min_i) min_i = v;
+            if (v > max_i) max_i = v;
+        }
+    }
+    uint32_t nv   = max_i - min_i + 1u;
+    uint32_t nidx = (mode == GL_TRIANGLES) ? icnt : ((icnt - 2u) * 3u);
+    if (nv > 64u || nv > VREN_BATCH_MAX_VERTS || nidx > VREN_BATCH_MAX_INDICES) return false;
+
+    uint32_t  stride  = 0u;
+    uintptr_t min_ptr = 0u;
+    if (!ensureBatchClientLayout(pid, &stride, &min_ptr)) return false;
+
+    if (g_vren.batch_idx_count != 0u &&
+        (g_vren.batch_vtx_count + nv > VREN_BATCH_MAX_VERTS ||
+         g_vren.batch_idx_count + nidx > VREN_BATCH_MAX_INDICES)) {
+        vrenFlushBatch();
+    }
+
+    uint32_t base_v = g_vren.batch_vtx_count;
+    copyBatchVerts(g_vren.batch_verts + (size_t)base_v * stride,
+                   (const uint8_t *)min_ptr + (size_t)min_i * stride,
+                   (size_t)nv * stride);
+
+    if (base_v == 0u) {
+        g_vren.batch_idx_kind = 0u;
+    } else if (g_vren.batch_idx_kind != 0u) {
+        demoteBatchIndicesToCustom();
+    }
+
+    uint16_t *o    = g_vren.batch_indices + g_vren.batch_idx_count;
+    uint32_t  bias = base_v - min_i;
+    if (type == GL_UNSIGNED_SHORT) {
+        const uint16_t *p16 = (const uint16_t *)src_idx;
+        if (mode == GL_TRIANGLES) {
+            for (uint32_t i = 0u; i < icnt; ++i) o[i] = (uint16_t)(p16[i] + bias);
+        } else if (mode == GL_TRIANGLE_STRIP) {
+            for (uint32_t i = 0u; i < icnt - 2u; ++i, o += 3) {
+                o[0] = (uint16_t)(p16[i + (i & 1u)] + bias);
+                o[1] = (uint16_t)(p16[i + 1u - (i & 1u)] + bias);
+                o[2] = (uint16_t)(p16[i + 2u] + bias);
+            }
+        } else {
+            uint16_t v0 = (uint16_t)(p16[0] + bias);
+            for (uint32_t i = 0u; i < icnt - 2u; ++i, o += 3) {
+                o[0] = v0;
+                o[1] = (uint16_t)(p16[i + 1u] + bias);
+                o[2] = (uint16_t)(p16[i + 2u] + bias);
+            }
+        }
+    } else {
+        const uint8_t *p8 = (const uint8_t *)src_idx;
+        if (mode == GL_TRIANGLES) {
+            for (uint32_t i = 0u; i < icnt; ++i) o[i] = (uint16_t)(p8[i] + bias);
+        } else if (mode == GL_TRIANGLE_STRIP) {
+            for (uint32_t i = 0u; i < icnt - 2u; ++i, o += 3) {
+                o[0] = (uint16_t)(p8[i + (i & 1u)] + bias);
+                o[1] = (uint16_t)(p8[i + 1u - (i & 1u)] + bias);
+                o[2] = (uint16_t)(p8[i + 2u] + bias);
+            }
+        } else {
+            uint16_t v0 = (uint16_t)(p8[0] + bias);
+            for (uint32_t i = 0u; i < icnt - 2u; ++i, o += 3) {
+                o[0] = v0;
+                o[1] = (uint16_t)(p8[i + 1u] + bias);
+                o[2] = (uint16_t)(p8[i + 2u] + bias);
+            }
         }
     }
 
@@ -2079,7 +2391,24 @@ static void drawElementsImpl(GLenum mode, GLsizei count, GLenum type,
         return;
     }
     if (count == 0) return;
+    if (__builtin_expect(g_vren.ffp_batch_pending, 0)) {
+        if (g_vren.ffp_flush_fn) g_vren.ffp_flush_fn();
+    }
+    bool has_ibo = g_vren.st.bound_ibo != 0 && g_vren.st.bound_ibo < VREN_MAX_BUFFERS
+                   && g_vren.buffers[g_vren.st.bound_ibo].data;
+    if (!has_ibo && basevertex == 0u && tryBatchDrawElements(mode, count, type, indices)) {
+        return;
+    }
     vrenBatchFlushIfPending();
+
+    if (has_ibo) {
+        VrenBufferObj *ib = &g_vren.buffers[g_vren.st.bound_ibo];
+        if (ib->last_used_frame != g_vren.frame_index) {
+            ib->last_used_frame = g_vren.frame_index;
+            ib->cow_this_frame  = 0u;
+        }
+        ib->last_used_scene = g_vren.scene_serial;
+    }
 
     SceGxmIndexFormat fmt = (type == GL_UNSIGNED_INT) ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
     uint32_t idx_size = (fmt == SCE_GXM_INDEX_FORMAT_U32) ? 4u : 2u;
@@ -2089,8 +2418,6 @@ static void drawElementsImpl(GLenum mode, GLsizei count, GLenum type,
     uint32_t scan_count = (uint32_t)count;
     uint32_t client_count = draw_count;
     bool have_client_count = false;
-    bool has_ibo = g_vren.st.bound_ibo != 0 && g_vren.st.bound_ibo < VREN_MAX_BUFFERS
-                   && g_vren.buffers[g_vren.st.bound_ibo].data;
     const void *src_idx = has_ibo
         ? (const uint8_t *)g_vren.buffers[g_vren.st.bound_ibo].data + (uintptr_t)indices
         : indices;

@@ -318,13 +318,23 @@ bool vrenGxmInit(const VrenConfig *cfg) {
     g_vren.back_buf  = 0u;
     g_vren.in_scene  = false;
     g_vren.scene_fbo = 0u;
-    g_vren.frame_index = 0;
-    g_vren.frame_draws = 0;
+    g_vren.frame_index  = 0;
+    g_vren.frame_draws  = 0;
+    g_vren.tex_bind_gen = 1u;
 
-    /* Pre-built sequential 16-bit index buffer for zero-copy glDrawArrays */
+    /* Pre-built sequential 16-bit index buffers for zero-copy glDrawArrays & 2D quad batches */
     g_vren.seq_idx_u16 = (uint16_t *)vrenAllocAligned(65535u * sizeof(uint16_t), 16u, VREN_MEM_RAM);
     if (g_vren.seq_idx_u16) {
         for (uint32_t i = 0; i < 65535u; ++i) g_vren.seq_idx_u16[i] = (uint16_t)i;
+    }
+    g_vren.seq_quad_idx_u16 = (uint16_t *)vrenAllocAligned(1024u * 6u * sizeof(uint16_t), 16u, VREN_MEM_RAM);
+    if (g_vren.seq_quad_idx_u16) {
+        for (uint32_t q = 0; q < 1024u; ++q) {
+            uint16_t  v = (uint16_t)(q * 4u);
+            uint16_t *o = g_vren.seq_quad_idx_u16 + q * 6u;
+            o[0] = v;                  o[1] = (uint16_t)(v + 1u); o[2] = (uint16_t)(v + 2u);
+            o[3] = (uint16_t)(v + 2u); o[4] = (uint16_t)(v + 1u); o[5] = (uint16_t)(v + 3u);
+        }
     }
     vrenTextureInitFallback();
 
@@ -620,6 +630,10 @@ void vrenGxmShutdown(void) {
     if (g_vren.seq_idx_u16) {
         vrenFree(g_vren.seq_idx_u16);
         g_vren.seq_idx_u16 = NULL;
+    }
+    if (g_vren.seq_quad_idx_u16) {
+        vrenFree(g_vren.seq_quad_idx_u16);
+        g_vren.seq_quad_idx_u16 = NULL;
     }
 
     if (g_vren.patcher) {
