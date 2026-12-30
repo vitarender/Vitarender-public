@@ -362,7 +362,7 @@ bool vrenTexturePrepareForFbo(VrenTextureObj *t, uint32_t *out_stride_px) {
     return true;
 }
 
-static bool resolveGlTexFormat(GLenum format, GLenum type,
+static bool resolveGlTexFormat(GLint internalformat, GLenum format, GLenum type,
                                SceGxmTextureFormat *out_gxm, uint32_t *out_bpp, bool *out_rgb24_to_rgba32)
 {
     *out_rgb24_to_rgba32 = false;
@@ -376,8 +376,20 @@ static bool resolveGlTexFormat(GLenum format, GLenum type,
         *out_bpp = 2u;
         return true;
     }
+    if (type == GL_UNSIGNED_SHORT_4_4_4_4_REV) {
+        /* 16-bit ARGB4444 (D3DFMT_A4R4G4B4) natively in SGX543 hardware */
+        *out_gxm = SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ARGB;
+        *out_bpp = 2u;
+        return true;
+    }
     if (type == GL_UNSIGNED_SHORT_5_5_5_1) {
         *out_gxm = SCE_GXM_TEXTURE_FORMAT_U5U5U5U1_RGBA;
+        *out_bpp = 2u;
+        return true;
+    }
+    if (type == GL_UNSIGNED_SHORT_1_5_5_5_REV) {
+        /* 16-bit ARGB1555 (D3DFMT_A1R5G5B5) natively in SGX543 hardware */
+        *out_gxm = SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ARGB;
         *out_bpp = 2u;
         return true;
     }
@@ -386,6 +398,13 @@ static bool resolveGlTexFormat(GLenum format, GLenum type,
             case GL_RGBA:
             case GL_RGBA8:
                 *out_gxm = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+                *out_bpp = 4u;
+                return true;
+            case GL_BGRA_EXT:
+                /* 32-bit BGRA/ARGB8888 (D3DFMT_A8R8G8B8 / X8R8G8B8) natively in hardware */
+                *out_gxm = (internalformat == GL_RGB || internalformat == GL_RGB8)
+                         ? SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1RGB
+                         : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB;
                 *out_bpp = 4u;
                 return true;
             case GL_RGB:
@@ -785,7 +804,6 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
                   GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const GLvoid *pixels)
 {
-    (void)internalformat;
     (void)border;
     vrenBatchFlushIfPending();
     int cube_face = cubeFaceIndex(target);
@@ -801,7 +819,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
     SceGxmTextureFormat gxm_fmt;
     uint32_t bpp = 4u;
     bool rgb24 = false;
-    if (!resolveGlTexFormat(format, type, &gxm_fmt, &bpp, &rgb24)) {
+    if (!resolveGlTexFormat(internalformat, format, type, &gxm_fmt, &bpp, &rgb24)) {
         vrenLog("tex: unsupported glTexImage2D format=0x%04X type=0x%04X", format, type);
         g_vren.st.last_error = GL_INVALID_ENUM;
         return;
@@ -1059,7 +1077,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
     SceGxmTextureFormat gxm_fmt;
     uint32_t bpp = 4u;
     bool rgb24 = false;
-    if (!resolveGlTexFormat(format, type, &gxm_fmt, &bpp, &rgb24) || bpp != t->bpp) {
+    if (!resolveGlTexFormat(GL_RGBA, format, type, &gxm_fmt, &bpp, &rgb24) || bpp != t->bpp) {
         return;
     }
 
@@ -1944,12 +1962,19 @@ static void downsample2x2(uint8_t *dst, const uint8_t *src, uint32_t sw, uint32_
                     uint32_t g = (((c00 >>  5) & 63u) + ((c10 >>  5) & 63u) + ((c01 >>  5) & 63u) + ((c11 >>  5) & 63u) + 2u) >> 2;
                     uint32_t b = (( c00        & 31u) + ( c10        & 31u) + ( c01        & 31u) + ( c11        & 31u) + 2u) >> 2;
                     out16 = (uint16_t)((r << 11) | (g << 5) | b);
-                } else if (fmt == SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_RGBA) {
+                } else if (fmt == SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_RGBA ||
+                           fmt == SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ARGB) {
                     uint32_t a = (((c00 >> 12) & 15u) + ((c10 >> 12) & 15u) + ((c01 >> 12) & 15u) + ((c11 >> 12) & 15u) + 2u) >> 2;
                     uint32_t b = (((c00 >>  8) & 15u) + ((c10 >>  8) & 15u) + ((c01 >>  8) & 15u) + ((c11 >>  8) & 15u) + 2u) >> 2;
                     uint32_t g = (((c00 >>  4) & 15u) + ((c10 >>  4) & 15u) + ((c01 >>  4) & 15u) + ((c11 >>  4) & 15u) + 2u) >> 2;
                     uint32_t r = (( c00        & 15u) + ( c10        & 15u) + ( c01        & 15u) + ( c11        & 15u) + 2u) >> 2;
                     out16 = (uint16_t)((a << 12) | (b << 8) | (g << 4) | r);
+                } else if (fmt == SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ARGB) {
+                    uint32_t a = ((((c00 >> 15) & 1u) + ((c10 >> 15) & 1u) + ((c01 >> 15) & 1u) + ((c11 >> 15) & 1u)) >= 2u) ? 1u : 0u;
+                    uint32_t r = (((c00 >> 10) & 31u) + ((c10 >> 10) & 31u) + ((c01 >> 10) & 31u) + ((c11 >> 10) & 31u) + 2u) >> 2;
+                    uint32_t g = (((c00 >>  5) & 31u) + ((c10 >>  5) & 31u) + ((c01 >>  5) & 31u) + ((c11 >>  5) & 31u) + 2u) >> 2;
+                    uint32_t b = (( c00        & 31u) + ( c10        & 31u) + ( c01        & 31u) + ( c11        & 31u) + 2u) >> 2;
+                    out16 = (uint16_t)((a << 15) | (r << 10) | (g << 5) | b);
                 } else if (fmt == SCE_GXM_TEXTURE_FORMAT_U8U8_GRRR) {
                     uint32_t l = ((c00 & 0xFFu) + (c10 & 0xFFu) + (c01 & 0xFFu) + (c11 & 0xFFu) + 2u) >> 2;
                     uint32_t a = (((c00 >> 8) & 0xFFu) + ((c10 >> 8) & 0xFFu) + ((c01 >> 8) & 0xFFu) + ((c11 >> 8) & 0xFFu) + 2u) >> 2;
