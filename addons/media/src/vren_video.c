@@ -57,6 +57,7 @@ static uint8_t       *g_vmem, *g_es, *g_pics[VID_PICTURES];
 static uint32_t       g_es_max, g_pitch, g_pic_h, g_vmem_size;
 static GLuint         g_ptex[VID_PICTURES];
 static SceGxmTexture *g_pgxm[VID_PICTURES];
+static void          *g_pfallback[VID_PICTURES];
 static int            g_pic_next, g_pic_shown = -1;
 static uint32_t       g_next_vsample, g_pictures_out;
 static int            g_yuv, g_to_yuv;
@@ -286,18 +287,28 @@ static void initPictureTextures(void) {
     }
 }
 
-static void glFinishCb(void *arg) {
+static void glResetTexCb(void *arg) {
     (void)arg;
     glFinish();
+    for (int i = 0; i < VID_PICTURES; ++i) {
+        if (g_pgxm[i] && g_pfallback[i]) {
+            sceGxmTextureInitLinear(g_pgxm[i], g_pfallback[i],
+                                    SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 8u, 8u, 0u);
+            sceGxmTextureSetMinFilter(g_pgxm[i], SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetMagFilter(g_pgxm[i], SCE_GXM_TEXTURE_FILTER_LINEAR);
+        }
+    }
 }
 
 static void glCreateTexCb(void *arg) {
     (void)arg;
+    static const uint32_t k_zero_8x8[64] = { 0 };
     glGenTextures(VID_PICTURES, g_ptex);
     for (int i = 0; i < VID_PICTURES; ++i) {
         glBindTexture(GL_TEXTURE_2D, g_ptex[i]);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        g_pgxm[i] = vrenGetGxmTexture(GL_TEXTURE_2D);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, k_zero_8x8);
+        g_pgxm[i]      = vrenGetGxmTexture(GL_TEXTURE_2D);
+        g_pfallback[i] = vrenGetTexDataPointer(GL_TEXTURE_2D);
     }
 }
 
@@ -307,10 +318,11 @@ static void closePictures(void) {
         g_vdec_open = 0;
     }
     if (g_vblock >= 0) {
-        runOnGlThread(glFinishCb, NULL);
+        runOnGlThread(glResetTexCb, NULL);
         sceGxmUnmapMemory(g_vmem);
         sceKernelFreeMemBlock(g_vblock);
         g_vblock = -1;
+        g_vmem   = NULL;
     }
     g_pic_shown = -1;
 }
@@ -400,8 +412,18 @@ static int decodeOnePicture(void) {
         g_vdec_errors++;
         return 0;
     }
-    for (uint32_t p = at; p + 4u <= at + s->size;) {
+    uint32_t end = at + s->size;
+    for (uint32_t p = at; p < end;) {
+        uint32_t rem = end - p;
+        if (rem < 4u) {
+            g_vdec_errors++;
+            return 0;
+        }
         uint32_t len = rd32(g_es + p);
+        if (len > rem - 4u) {
+            g_vdec_errors++;
+            return 0;
+        }
         g_es[p] = g_es[p + 1u] = g_es[p + 2u] = 0;
         g_es[p + 3u] = 1;
         p += 4u + len;

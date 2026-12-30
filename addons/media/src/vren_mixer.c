@@ -2,6 +2,7 @@
 #include "vren_mixer.h"
 
 #include <vitarender.h>
+#include <arm_neon.h>
 #include <math.h>
 #include <string.h>
 #include <psp2/audioout.h>
@@ -254,26 +255,74 @@ static void mixVoiceInto(VrenMixVoice *v, int32_t *acc, int n, uint32_t scale_q1
     /* Fast path 1: native 48 kHz 16-bit PCM (step == 1.0, frac == 0 -> zero interpolation) */
     if (wide && step_int == 1u && step_frac == 0u && frac == 0u) {
         const int16_t *s = (const int16_t *)v->data;
-        for (int i = 0; i < n; ++i) {
-            if (pos >= frames) {
-                if (!voiceCanLoop(v)) {
-                    v->playing = 0u;
-                    v->pos     = 0u;
-                    v->frac    = 0u;
-                    return;
+        if (!cross) {
+            const int32_t g_arr[4] = { m0, m3, m0, m3 };
+            int32x4_t vgain = vld1q_s32(g_arr);
+            int i = 0;
+            while (i < n) {
+                if (pos >= frames) {
+                    if (!voiceCanLoop(v)) {
+                        v->playing = 0u;
+                        v->pos     = 0u;
+                        v->frac    = 0u;
+                        return;
+                    }
+                    pos %= frames;
                 }
-                pos %= frames;
+                uint32_t rem_out = (uint32_t)(n - i);
+                uint32_t avail   = frames - pos;
+                uint32_t cnt     = (avail < rem_out) ? avail : rem_out;
+                int32_t *ap      = acc + i * 2;
+                uint32_t k       = 0u;
+                if (stereo) {
+                    const int16_t *sp = s + (size_t)pos * 2u;
+                    for (; k + 4u <= cnt; k += 4u) {
+                        int16x8_t s16 = vld1q_s16(sp + k * 2u);
+                        int32x4_t lo  = vshrq_n_s32(vmulq_s32(vmovl_s16(vget_low_s16(s16)),  vgain), 15);
+                        int32x4_t hi  = vshrq_n_s32(vmulq_s32(vmovl_s16(vget_high_s16(s16)), vgain), 15);
+                        vst1q_s32(ap + k * 2u + 0u, vaddq_s32(vld1q_s32(ap + k * 2u + 0u), lo));
+                        vst1q_s32(ap + k * 2u + 4u, vaddq_s32(vld1q_s32(ap + k * 2u + 4u), hi));
+                    }
+                    for (; k < cnt; ++k) {
+                        ap[k * 2u]      += (m0 * (int32_t)sp[k * 2u])      >> 15;
+                        ap[k * 2u + 1u] += (m3 * (int32_t)sp[k * 2u + 1u]) >> 15;
+                    }
+                } else {
+                    const int16_t *sp = s + pos;
+                    for (; k + 4u <= cnt; k += 4u) {
+                        int16x4_t   m4  = vld1_s16(sp + k);
+                        int16x4x2_t dup = vzip_s16(m4, m4);
+                        int32x4_t   lo  = vshrq_n_s32(vmulq_s32(vmovl_s16(dup.val[0]), vgain), 15);
+                        int32x4_t   hi  = vshrq_n_s32(vmulq_s32(vmovl_s16(dup.val[1]), vgain), 15);
+                        vst1q_s32(ap + k * 2u + 0u, vaddq_s32(vld1q_s32(ap + k * 2u + 0u), lo));
+                        vst1q_s32(ap + k * 2u + 4u, vaddq_s32(vld1q_s32(ap + k * 2u + 4u), hi));
+                    }
+                    for (; k < cnt; ++k) {
+                        int32_t sv = sp[k];
+                        ap[k * 2u]      += (m0 * sv) >> 15;
+                        ap[k * 2u + 1u] += (m3 * sv) >> 15;
+                    }
+                }
+                pos += cnt;
+                i   += (int)cnt;
             }
-            int32_t l = stereo ? s[pos * 2u]     : s[pos];
-            int32_t r = stereo ? s[pos * 2u + 1u] : l;
-            if (cross) {
+        } else {
+            for (int i = 0; i < n; ++i) {
+                if (pos >= frames) {
+                    if (!voiceCanLoop(v)) {
+                        v->playing = 0u;
+                        v->pos     = 0u;
+                        v->frac    = 0u;
+                        return;
+                    }
+                    pos %= frames;
+                }
+                int32_t l = stereo ? s[pos * 2u]      : s[pos];
+                int32_t r = stereo ? s[pos * 2u + 1u] : l;
                 acc[i * 2]     += (m0 * l + m1 * r) >> 15;
                 acc[i * 2 + 1] += (m2 * l + m3 * r) >> 15;
-            } else {
-                acc[i * 2]     += (m0 * l) >> 15;
-                acc[i * 2 + 1] += (m3 * r) >> 15;
+                pos++;
             }
-            pos++;
         }
         if (pos >= frames) {
             if (!voiceCanLoop(v)) {
@@ -424,16 +473,56 @@ static void mixMusicInto(VrenMixMusic *m, int32_t *acc, int n) {
     uint32_t take  = (ready < (uint32_t)n) ? ready : (uint32_t)n;
     uint32_t mask  = m->ring_frames - 1u;
     uint32_t rd    = m->rd;
-    for (uint32_t i = 0; i < take; ++i, ++rd) {
-        const int16_t *s = m->ring + (rd & mask) * 2u;
-        acc[i * 2]     += (s[0] * g) >> 15;
-        acc[i * 2 + 1] += (s[1] * g) >> 15;
+    uint32_t done  = 0u;
+    while (done < take) {
+        uint32_t ridx  = rd & mask;
+        uint32_t avail = m->ring_frames - ridx;
+        uint32_t cnt   = (take - done < avail) ? (take - done) : avail;
+        const int16_t *sp = m->ring + (size_t)ridx * 2u;
+        int32_t       *ap = acc + (size_t)done * 2u;
+        uint32_t k = 0u;
+        for (; k + 4u <= cnt; k += 4u) {
+            int16x8_t s16 = vld1q_s16(sp + k * 2u);
+            int32x4_t lo  = vshrq_n_s32(vmulq_n_s32(vmovl_s16(vget_low_s16(s16)),  g), 15);
+            int32x4_t hi  = vshrq_n_s32(vmulq_n_s32(vmovl_s16(vget_high_s16(s16)), g), 15);
+            vst1q_s32(ap + k * 2u + 0u, vaddq_s32(vld1q_s32(ap + k * 2u + 0u), lo));
+            vst1q_s32(ap + k * 2u + 4u, vaddq_s32(vld1q_s32(ap + k * 2u + 4u), hi));
+        }
+        for (; k < cnt; ++k) {
+            ap[k * 2u]      += ((int32_t)sp[k * 2u]      * g) >> 15;
+            ap[k * 2u + 1u] += ((int32_t)sp[k * 2u + 1u] * g) >> 15;
+        }
+        rd   += cnt;
+        done += cnt;
     }
     __sync_synchronize();
     m->rd = rd;
     if (take < (uint32_t)n && m->eof && m->wr == m->rd) {
         m->finished = 1;
     }
+}
+
+static inline int16_t softClipBusSample(int32_t sx, int32_t bgm) {
+    /* Soft-limit the SFX bus independently so loud SFX bursts never crush BGM */
+    if (sx > 16384) {
+        int32_t e = sx - 16384;
+        sx = 16384 + (int32_t)(((int64_t)e * 6144) / (6144 + e));
+    } else if (sx < -16384) {
+        int32_t e = -16384 - sx;
+        sx = -16384 - (int32_t)(((int64_t)e * 6144) / (6144 + e));
+    }
+    int32_t s = bgm + sx;
+    /* Final smooth soft-clipper above +-26624 avoids digital crackling */
+    if (s > 26624) {
+        int32_t e = s - 26624;
+        s = 26624 + (int32_t)(((int64_t)e * 6143) / (6143 + e));
+        if (s > 32767) s = 32767;
+    } else if (s < -26624) {
+        int32_t e = -26624 - s;
+        s = -26624 - (int32_t)(((int64_t)e * 6143) / (6143 + e));
+        if (s < -32768) s = -32768;
+    }
+    return (int16_t)s;
 }
 
 static int mixerThreadFn(SceSize args, void *argp) {
@@ -501,28 +590,33 @@ static int mixerThreadFn(SceSize args, void *argp) {
         vrenMixerUnlock();
 
         int16_t *o = out[buf];
-        for (int i = 0; i < grain * 2; ++i) {
-            /* Soft-limit the SFX bus independently so loud SFX bursts never crush BGM */
-            int32_t sx = acc_sfx[i];
-            if (sx > 16384) {
-                int32_t e = sx - 16384;
-                sx = 16384 + (int32_t)(((int64_t)e * 6144) / (6144 + e));
-            } else if (sx < -16384) {
-                int32_t e = -16384 - sx;
-                sx = -16384 - (int32_t)(((int64_t)e * 6144) / (6144 + e));
+        const int total_samples    = grain * 2;
+        const int32x4_t v_sfx_knee = vdupq_n_s32(16384);
+        const int32x4_t v_out_knee = vdupq_n_s32(26624);
+        int i = 0;
+        for (; i + 8 <= total_samples; i += 8) {
+            int32x4_t sx0 = vld1q_s32(acc_sfx + i);
+            int32x4_t sx1 = vld1q_s32(acc_sfx + i + 4);
+            uint32x4_t ov_sx = vorrq_u32(vcgtq_s32(vabsq_s32(sx0), v_sfx_knee),
+                                         vcgtq_s32(vabsq_s32(sx1), v_sfx_knee));
+            uint32x2_t f_sx  = vorr_u32(vget_low_u32(ov_sx), vget_high_u32(ov_sx));
+            if ((vget_lane_u32(f_sx, 0) | vget_lane_u32(f_sx, 1)) == 0u) {
+                int32x4_t s0 = vaddq_s32(vld1q_s32(acc_bgm + i),     sx0);
+                int32x4_t s1 = vaddq_s32(vld1q_s32(acc_bgm + i + 4), sx1);
+                uint32x4_t ov_s = vorrq_u32(vcgtq_s32(vabsq_s32(s0), v_out_knee),
+                                            vcgtq_s32(vabsq_s32(s1), v_out_knee));
+                uint32x2_t f_s  = vorr_u32(vget_low_u32(ov_s), vget_high_u32(ov_s));
+                if ((vget_lane_u32(f_s, 0) | vget_lane_u32(f_s, 1)) == 0u) {
+                    vst1q_s16(o + i, vcombine_s16(vmovn_s32(s0), vmovn_s32(s1)));
+                    continue;
+                }
             }
-            int32_t s = acc_bgm[i] + sx;
-            /* Final smooth soft-clipper above +-26624 avoids digital crackling */
-            if (s > 26624) {
-                int32_t e = s - 26624;
-                s = 26624 + (int32_t)(((int64_t)e * 6143) / (6143 + e));
-                if (s > 32767) s = 32767;
-            } else if (s < -26624) {
-                int32_t e = -26624 - s;
-                s = -26624 - (int32_t)(((int64_t)e * 6143) / (6143 + e));
-                if (s < -32768) s = -32768;
+            for (int k = i; k < i + 8; ++k) {
+                o[k] = softClipBusSample(acc_sfx[k], acc_bgm[k]);
             }
-            o[i] = (int16_t)s;
+        }
+        for (; i < total_samples; ++i) {
+            o[i] = softClipBusSample(acc_sfx[i], acc_bgm[i]);
         }
         sceAudioOutOutput(port, o);
         buf ^= 1;
