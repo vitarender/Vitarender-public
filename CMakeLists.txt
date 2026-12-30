@@ -124,6 +124,7 @@ if(VITARENDER_ADDON_DX)
     addons/dx/src/vren_dx_iocache.c
     addons/dx/src/vren_dx_fiber.c
     addons/dx/src/vren_dx_fiber_arm.S
+    addons/dx/src/vren_dx_prof.c
     addons/dx/src/vren_dx_win32.c
   )
   target_include_directories(VitaRenderDX
