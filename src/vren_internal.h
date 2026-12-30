@@ -48,6 +48,9 @@ typedef struct VrenBufferObj {
     void     *data;
     uint32_t  size;
     GLenum    usage;
+    uint32_t  last_used_scene;
+    uint64_t  last_used_frame;
+    uint8_t   cow_this_frame;
 } VrenBufferObj;
 
 /* GPU texture object */
@@ -329,8 +332,9 @@ typedef struct VrenRuntime {
     SceGxmDepthStencilSurface depth_surface;
     VrenMsaaMode          app_default_msaa;
 
-    /* Pre-built sequential 16-bit index buffer (0..65534) for zero-copy glDrawArrays */
+    /* Pre-built sequential 16-bit index buffers for zero-copy glDrawArrays & 2D quad batches */
     uint16_t             *seq_idx_u16;
+    uint16_t             *seq_quad_idx_u16;
 
     /* Fallback 1x1 white textures for unbound samplers */
     SceGxmTexture         fallback_tex;
@@ -375,6 +379,9 @@ typedef struct VrenRuntime {
     SceGxmFragmentProgram *cur_fp;
     GLuint                 cur_v_ubuf_prog;
     GLuint                 cur_f_ubuf_prog;
+    GLuint                 cur_sampler_prog;
+    uint32_t               cur_sampler_gen;
+    uint32_t               tex_bind_gen;
     const SceGxmTexture   *cur_frag_tex[VREN_MAX_TEX_UNITS];
     const SceGxmTexture   *cur_vtx_tex[VREN_MAX_TEX_UNITS];
     const void            *cur_stream_ptr[SCE_GXM_MAX_VERTEX_STREAMS];
@@ -390,6 +397,20 @@ typedef struct VrenRuntime {
     GLuint                 cached_stream_vbo[SCE_GXM_MAX_VERTEX_STREAMS];
     uint32_t               cached_stream_stride[SCE_GXM_MAX_VERTEX_STREAMS];
     uintptr_t              cached_stream_base_off[SCE_GXM_MAX_VERTEX_STREAMS];
+
+    /* Fast-path client-array VP cache (DrawPrimitiveUP / DrawIndexedPrimitiveUP) */
+    bool                   cached_cli_vp_valid;
+    GLuint                 cached_cli_vp_prog;
+    uint8_t                cached_cli_vp_idx_src;
+    uint32_t               cached_cli_fmt_gen;
+    SceGxmVertexProgram   *cached_cli_vp;
+    uint32_t               cached_cli_stream_count;
+    uint32_t               cached_cli_stream_stride[SCE_GXM_MAX_VERTEX_STREAMS];
+    uint8_t                cached_cli_stream_lead_loc[SCE_GXM_MAX_VERTEX_STREAMS];
+    uint8_t                cached_cli_attr_count;
+    uint8_t                cached_cli_attr_loc[SCE_GXM_MAX_VERTEX_ATTRIBUTES];
+    uint8_t                cached_cli_attr_stream[SCE_GXM_MAX_VERTEX_ATTRIBUTES];
+    uint16_t               cached_cli_attr_off[SCE_GXM_MAX_VERTEX_ATTRIBUTES];
 
     SceGxmFragmentProgram *cached_fp;
     GLuint                 cached_fp_prog;
@@ -448,6 +469,7 @@ typedef struct VrenRuntime {
     void                (*ffp_flush_fn)(void);
     bool                  ffp_batch_pending;
     bool                  batch_layout_valid;
+    uint8_t               batch_idx_kind; /* 0=custom, 1=seq_idx_u16, 2=seq_quad_idx_u16 */
     uint32_t              batch_idx_count;
     uint32_t              batch_vtx_count;
     uint32_t              batch_stride;
@@ -472,6 +494,7 @@ typedef struct VrenRuntime {
     bool                  shacccg_ready;
     SceUID                shacccg_modid;
     bool                  skip_shader_disk_cache;
+    bool                  use_common_shader_cache;
     bool                  shader_cache_dir_ready;
     uint32_t              shader_cache_hits;
     uint32_t              shader_cache_misses;

@@ -187,9 +187,6 @@ void vrenTextureInitFallback(void) {
     }
 }
 
-static uint8_t *g_swiz_tmp     = NULL;
-static uint32_t g_swiz_tmp_cap = 0;
-
 void vrenTextureDestroyAll(void) {
     for (int i = 1; i < VREN_MAX_TEXTURES; ++i) {
         if (g_vren.textures[i].used) {
@@ -206,10 +203,8 @@ void vrenTextureDestroyAll(void) {
         vrenFree(g_vren.fallback_cube_data);
         g_vren.fallback_cube_data = NULL;
     }
-    free(g_swiz_tmp);
-    g_swiz_tmp     = NULL;
-    g_swiz_tmp_cap = 0;
     g_vren.next_free_tex = 1u;
+    g_vren.tex_bind_gen++;
 }
 
 static inline void invalidateCachedGxmTex(const SceGxmTexture *gxm_tex) {
@@ -217,6 +212,7 @@ static inline void invalidateCachedGxmTex(const SceGxmTexture *gxm_tex) {
         if (g_vren.cur_frag_tex[u] == gxm_tex) g_vren.cur_frag_tex[u] = NULL;
         if (g_vren.cur_vtx_tex[u]  == gxm_tex) g_vren.cur_vtx_tex[u]  = NULL;
     }
+    g_vren.tex_bind_gen++;
 }
 
 void vrenTextureApplyParams(VrenTextureObj *t) {
@@ -512,6 +508,7 @@ void glDeleteTextures(GLsizei n, const GLuint *textures) {
     }
     memset(g_vren.cur_frag_tex, 0, sizeof(g_vren.cur_frag_tex));
     memset(g_vren.cur_vtx_tex,  0, sizeof(g_vren.cur_vtx_tex));
+    g_vren.tex_bind_gen++;
 }
 
 void glBindTexture(GLenum target, GLuint texture) {
@@ -520,11 +517,13 @@ void glBindTexture(GLenum target, GLuint texture) {
         if (g_vren.st.bound_tex[g_vren.st.active_tex_unit] != texture) {
             vrenBatchFlushIfPending();
             g_vren.st.bound_tex[g_vren.st.active_tex_unit] = texture;
+            g_vren.tex_bind_gen++;
         }
     } else if (target == GL_TEXTURE_CUBE_MAP) {
         if (g_vren.st.bound_tex_cube[g_vren.st.active_tex_unit] != texture) {
             vrenBatchFlushIfPending();
             g_vren.st.bound_tex_cube[g_vren.st.active_tex_unit] = texture;
+            g_vren.tex_bind_gen++;
         }
     }
 }
@@ -677,16 +676,28 @@ static void copyRowsToSwizzled(uint8_t *dst, uint32_t tex_w, uint32_t tex_h,
                 d32[y_off | x_lut[x]] = px;
             }
         } else if (bpp == 2u) {
-            const uint16_t *s16 = (const uint16_t *)s;
-            uint16_t       *d16 = (uint16_t *)dst;
-            for (uint32_t x = 0; x < sub_w; ++x) {
-                d16[y_off | x_lut[x]] = s16[x];
+            uint16_t *d16 = (uint16_t *)dst;
+            if (((uintptr_t)s & 1u) == 0u) {
+                const uint16_t *s16 = (const uint16_t *)s;
+                for (uint32_t x = 0; x < sub_w; ++x) d16[y_off | x_lut[x]] = s16[x];
+            } else {
+                for (uint32_t x = 0; x < sub_w; ++x) {
+                    uint16_t px;
+                    memcpy(&px, s + (size_t)x * 2u, 2u);
+                    d16[y_off | x_lut[x]] = px;
+                }
             }
         } else if (bpp == 4u) {
-            const uint32_t *s32 = (const uint32_t *)s;
-            uint32_t       *d32 = (uint32_t *)dst;
-            for (uint32_t x = 0; x < sub_w; ++x) {
-                d32[y_off | x_lut[x]] = s32[x];
+            uint32_t *d32 = (uint32_t *)dst;
+            if (((uintptr_t)s & 3u) == 0u) {
+                const uint32_t *s32 = (const uint32_t *)s;
+                for (uint32_t x = 0; x < sub_w; ++x) d32[y_off | x_lut[x]] = s32[x];
+            } else {
+                for (uint32_t x = 0; x < sub_w; ++x) {
+                    uint32_t px;
+                    memcpy(&px, s + (size_t)x * 4u, 4u);
+                    d32[y_off | x_lut[x]] = px;
+                }
             }
         } else {
             for (uint32_t x = 0; x < sub_w; ++x) {
@@ -698,9 +709,55 @@ static void copyRowsToSwizzled(uint8_t *dst, uint32_t tex_w, uint32_t tex_h,
     if (x_lut != stack_x) free(x_lut);
 }
 
-/* Fast 4x4 cache-line block Morton swizzler for 16-bit POT textures (w,h >= 4).
- * Writes 8 sequential 32-bit words (32 bytes) per 4x4 tile directly to VRAM,
- * saturating the Cortex-A9 write-combining buffer with zero staging copy. */
+/* Fast 4x4 block Morton swizzler for 8-bit POT textures (w,h >= 4).
+ * Emits 16 contiguous bytes per 4x4 tile directly to VRAM with zero staging buffer. */
+static void swizzleBlock4x4_8(uint8_t *dst, const uint8_t *src, uint32_t w, uint32_t h, uint32_t src_pitch) {
+    uint32_t min_dim = (w < h) ? w : h;
+    uint32_t mask    = min_dim - 1u;
+    uint32_t k       = 0u;
+    while ((1u << k) < min_dim) k++;
+    uint32_t shift2  = k * 2u;
+
+    uint32_t bx_count = w >> 2;
+    uint32_t stack_bx[256];
+    uint32_t *bx_lut = (bx_count <= 256u) ? stack_bx : (uint32_t *)malloc(bx_count * sizeof(uint32_t));
+    if (!bx_lut) return;
+
+    if (w > h) {
+        for (uint32_t bx = 0; bx < bx_count; ++bx) {
+            uint32_t x = bx << 2;
+            bx_lut[bx] = (mortonSpread16(x & mask) << 1) | ((x >> k) << shift2);
+        }
+    } else {
+        for (uint32_t bx = 0; bx < bx_count; ++bx) {
+            uint32_t x = bx << 2;
+            bx_lut[bx] = mortonSpread16(x & mask) << 1;
+        }
+    }
+
+    for (uint32_t y = 0; y < h; y += 4u) {
+        uint32_t y_base = mortonSpread16(y & mask) | ((h > w) ? ((y >> k) << shift2) : 0u);
+        const uint8_t *r0 = src + (size_t)(y + 0u) * src_pitch;
+        const uint8_t *r1 = src + (size_t)(y + 1u) * src_pitch;
+        const uint8_t *r2 = src + (size_t)(y + 2u) * src_pitch;
+        const uint8_t *r3 = src + (size_t)(y + 3u) * src_pitch;
+
+        for (uint32_t bx = 0; bx < bx_count; ++bx) {
+            uint32_t x = bx << 2;
+            uint8_t blk[16];
+            blk[0]  = r0[x + 0]; blk[1]  = r1[x + 0]; blk[2]  = r0[x + 1]; blk[3]  = r1[x + 1];
+            blk[4]  = r2[x + 0]; blk[5]  = r3[x + 0]; blk[6]  = r2[x + 1]; blk[7]  = r3[x + 1];
+            blk[8]  = r0[x + 2]; blk[9]  = r1[x + 2]; blk[10] = r0[x + 3]; blk[11] = r1[x + 3];
+            blk[12] = r2[x + 2]; blk[13] = r3[x + 2]; blk[14] = r2[x + 3]; blk[15] = r3[x + 3];
+            vst1q_u8(dst + (y_base | bx_lut[bx]), vld1q_u8(blk));
+        }
+    }
+
+    if (bx_lut != stack_bx) free(bx_lut);
+}
+
+/* Fast ARM NEON 4x4 block Morton swizzler for 16-bit POT textures (w,h >= 4).
+ * Unaligned-source safe via vld1_u8; bursts 32 contiguous bytes per 4x4 tile directly to VRAM. */
 static void swizzleBlock4x4_16(uint8_t *dst, const uint8_t *src, uint32_t w, uint32_t h, uint32_t src_pitch) {
     uint32_t min_dim = (w < h) ? w : h;
     uint32_t mask    = min_dim - 1u;
@@ -716,41 +773,42 @@ static void swizzleBlock4x4_16(uint8_t *dst, const uint8_t *src, uint32_t w, uin
     if (w > h) {
         for (uint32_t bx = 0; bx < bx_count; ++bx) {
             uint32_t x = bx << 2;
-            bx_lut[bx] = ((mortonSpread16(x & mask) << 1) | ((x >> k) << shift2)) >> 1; /* in uint32_t units */
+            bx_lut[bx] = (mortonSpread16(x & mask) << 1) | ((x >> k) << shift2);
         }
     } else {
         for (uint32_t bx = 0; bx < bx_count; ++bx) {
             uint32_t x = bx << 2;
-            bx_lut[bx] = (mortonSpread16(x & mask) << 1) >> 1;
+            bx_lut[bx] = mortonSpread16(x & mask) << 1;
         }
     }
 
-    uint32_t *d32 = (uint32_t *)dst;
+    uint16_t *d16 = (uint16_t *)dst;
     for (uint32_t y = 0; y < h; y += 4u) {
-        uint32_t y_base = (mortonSpread16(y & mask) | ((h > w) ? ((y >> k) << shift2) : 0u)) >> 1;
-        const uint16_t *r0 = (const uint16_t *)(src + (size_t)(y + 0u) * src_pitch);
-        const uint16_t *r1 = (const uint16_t *)(src + (size_t)(y + 1u) * src_pitch);
-        const uint16_t *r2 = (const uint16_t *)(src + (size_t)(y + 2u) * src_pitch);
-        const uint16_t *r3 = (const uint16_t *)(src + (size_t)(y + 3u) * src_pitch);
+        uint32_t y_base = mortonSpread16(y & mask) | ((h > w) ? ((y >> k) << shift2) : 0u);
+        const uint8_t *r0 = src + (size_t)(y + 0u) * src_pitch;
+        const uint8_t *r1 = src + (size_t)(y + 1u) * src_pitch;
+        const uint8_t *r2 = src + (size_t)(y + 2u) * src_pitch;
+        const uint8_t *r3 = src + (size_t)(y + 3u) * src_pitch;
 
         for (uint32_t bx = 0; bx < bx_count; ++bx) {
-            uint32_t *out = d32 + (y_base | bx_lut[bx]);
-            uint32_t x = bx << 2;
-            out[0] = (uint32_t)r0[x + 0] | ((uint32_t)r1[x + 0] << 16);
-            out[1] = (uint32_t)r0[x + 1] | ((uint32_t)r1[x + 1] << 16);
-            out[2] = (uint32_t)r2[x + 0] | ((uint32_t)r3[x + 0] << 16);
-            out[3] = (uint32_t)r2[x + 1] | ((uint32_t)r3[x + 1] << 16);
-            out[4] = (uint32_t)r0[x + 2] | ((uint32_t)r1[x + 2] << 16);
-            out[5] = (uint32_t)r0[x + 3] | ((uint32_t)r1[x + 3] << 16);
-            out[6] = (uint32_t)r2[x + 2] | ((uint32_t)r3[x + 2] << 16);
-            out[7] = (uint32_t)r2[x + 3] | ((uint32_t)r3[x + 3] << 16);
+            uint32_t off = (bx << 2) * 2u;
+            uint16x4_t v0 = vreinterpret_u16_u8(vld1_u8(r0 + off));
+            uint16x4_t v1 = vreinterpret_u16_u8(vld1_u8(r1 + off));
+            uint16x4_t v2 = vreinterpret_u16_u8(vld1_u8(r2 + off));
+            uint16x4_t v3 = vreinterpret_u16_u8(vld1_u8(r3 + off));
+            uint16x4x2_t z01 = vzip_u16(v0, v1);
+            uint16x4x2_t z23 = vzip_u16(v2, v3);
+            uint16_t *out = d16 + (y_base | bx_lut[bx]);
+            vst1q_u16(out + 0, vcombine_u16(z01.val[0], z23.val[0]));
+            vst1q_u16(out + 8, vcombine_u16(z01.val[1], z23.val[1]));
         }
     }
 
     if (bx_lut != stack_bx) free(bx_lut);
 }
 
-/* Fast 4x4 block Morton swizzler for 32-bit POT textures (w,h >= 4). */
+/* Fast ARM NEON 4x4 block Morton swizzler for 32-bit POT textures (w,h >= 4).
+ * Unaligned-source safe via vld1q_u8; bursts 64-byte cache lines directly to VRAM. */
 static void swizzleBlock4x4_32(uint8_t *dst, const uint8_t *src, uint32_t w, uint32_t h, uint32_t src_pitch) {
     uint32_t min_dim = (w < h) ? w : h;
     uint32_t mask    = min_dim - 1u;
@@ -778,26 +836,110 @@ static void swizzleBlock4x4_32(uint8_t *dst, const uint8_t *src, uint32_t w, uin
     uint32_t *d32 = (uint32_t *)dst;
     for (uint32_t y = 0; y < h; y += 4u) {
         uint32_t y_base = mortonSpread16(y & mask) | ((h > w) ? ((y >> k) << shift2) : 0u);
-        const uint32_t *r0 = (const uint32_t *)(src + (size_t)(y + 0u) * src_pitch);
-        const uint32_t *r1 = (const uint32_t *)(src + (size_t)(y + 1u) * src_pitch);
-        const uint32_t *r2 = (const uint32_t *)(src + (size_t)(y + 2u) * src_pitch);
-        const uint32_t *r3 = (const uint32_t *)(src + (size_t)(y + 3u) * src_pitch);
+        const uint8_t *r0 = src + (size_t)(y + 0u) * src_pitch;
+        const uint8_t *r1 = src + (size_t)(y + 1u) * src_pitch;
+        const uint8_t *r2 = src + (size_t)(y + 2u) * src_pitch;
+        const uint8_t *r3 = src + (size_t)(y + 3u) * src_pitch;
 
         for (uint32_t bx = 0; bx < bx_count; ++bx) {
+            uint32_t off = (bx << 2) * 4u;
+            uint32x4_t q0 = vreinterpretq_u32_u8(vld1q_u8(r0 + off));
+            uint32x4_t q1 = vreinterpretq_u32_u8(vld1q_u8(r1 + off));
+            uint32x4_t q2 = vreinterpretq_u32_u8(vld1q_u8(r2 + off));
+            uint32x4_t q3 = vreinterpretq_u32_u8(vld1q_u8(r3 + off));
+            uint32x4x2_t z01 = vzipq_u32(q0, q1);
+            uint32x4x2_t z23 = vzipq_u32(q2, q3);
             uint32_t *out = d32 + (y_base | bx_lut[bx]);
-            uint32_t x = bx << 2;
-            out[0]  = r0[x + 0]; out[1]  = r1[x + 0];
-            out[2]  = r0[x + 1]; out[3]  = r1[x + 1];
-            out[4]  = r2[x + 0]; out[5]  = r3[x + 0];
-            out[6]  = r2[x + 1]; out[7]  = r3[x + 1];
-            out[8]  = r0[x + 2]; out[9]  = r1[x + 2];
-            out[10] = r0[x + 3]; out[11] = r1[x + 3];
-            out[12] = r2[x + 2]; out[13] = r3[x + 2];
-            out[14] = r2[x + 3]; out[15] = r3[x + 3];
+            vst1q_u32(out +  0, z01.val[0]);
+            vst1q_u32(out +  4, z23.val[0]);
+            vst1q_u32(out +  8, z01.val[1]);
+            vst1q_u32(out + 12, z23.val[1]);
         }
     }
 
     if (bx_lut != stack_bx) free(bx_lut);
+}
+
+static inline uint32x4_t load4Rgb24AsRgba32(const uint8_t *p) {
+    uint32_t px[4];
+    px[0] = (uint32_t)p[0] | ((uint32_t)p[1]  << 8) | ((uint32_t)p[2]  << 16) | 0xFF000000u;
+    px[1] = (uint32_t)p[3] | ((uint32_t)p[4]  << 8) | ((uint32_t)p[5]  << 16) | 0xFF000000u;
+    px[2] = (uint32_t)p[6] | ((uint32_t)p[7]  << 8) | ((uint32_t)p[8]  << 16) | 0xFF000000u;
+    px[3] = (uint32_t)p[9] | ((uint32_t)p[10] << 8) | ((uint32_t)p[11] << 16) | 0xFF000000u;
+    return vld1q_u32(px);
+}
+
+/* Fast ARM NEON 4x4 block Morton swizzler for RGB888 -> RGBA8888 POT textures (w,h >= 4). */
+static void swizzleBlock4x4_RGB24(uint8_t *dst, const uint8_t *src, uint32_t w, uint32_t h, uint32_t src_pitch) {
+    uint32_t min_dim = (w < h) ? w : h;
+    uint32_t mask    = min_dim - 1u;
+    uint32_t k       = 0u;
+    while ((1u << k) < min_dim) k++;
+    uint32_t shift2  = k * 2u;
+
+    uint32_t bx_count = w >> 2;
+    uint32_t stack_bx[256];
+    uint32_t *bx_lut = (bx_count <= 256u) ? stack_bx : (uint32_t *)malloc(bx_count * sizeof(uint32_t));
+    if (!bx_lut) return;
+
+    if (w > h) {
+        for (uint32_t bx = 0; bx < bx_count; ++bx) {
+            uint32_t x = bx << 2;
+            bx_lut[bx] = (mortonSpread16(x & mask) << 1) | ((x >> k) << shift2);
+        }
+    } else {
+        for (uint32_t bx = 0; bx < bx_count; ++bx) {
+            uint32_t x = bx << 2;
+            bx_lut[bx] = mortonSpread16(x & mask) << 1;
+        }
+    }
+
+    uint32_t *d32 = (uint32_t *)dst;
+    for (uint32_t y = 0; y < h; y += 4u) {
+        uint32_t y_base = mortonSpread16(y & mask) | ((h > w) ? ((y >> k) << shift2) : 0u);
+        const uint8_t *r0 = src + (size_t)(y + 0u) * src_pitch;
+        const uint8_t *r1 = src + (size_t)(y + 1u) * src_pitch;
+        const uint8_t *r2 = src + (size_t)(y + 2u) * src_pitch;
+        const uint8_t *r3 = src + (size_t)(y + 3u) * src_pitch;
+
+        for (uint32_t bx = 0; bx < bx_count; ++bx) {
+            uint32_t off = (bx << 2) * 3u;
+            uint32x4_t q0 = load4Rgb24AsRgba32(r0 + off);
+            uint32x4_t q1 = load4Rgb24AsRgba32(r1 + off);
+            uint32x4_t q2 = load4Rgb24AsRgba32(r2 + off);
+            uint32x4_t q3 = load4Rgb24AsRgba32(r3 + off);
+            uint32x4x2_t z01 = vzipq_u32(q0, q1);
+            uint32x4x2_t z23 = vzipq_u32(q2, q3);
+            uint32_t *out = d32 + (y_base | bx_lut[bx]);
+            vst1q_u32(out +  0, z01.val[0]);
+            vst1q_u32(out +  4, z23.val[0]);
+            vst1q_u32(out +  8, z01.val[1]);
+            vst1q_u32(out + 12, z23.val[1]);
+        }
+    }
+
+    if (bx_lut != stack_bx) free(bx_lut);
+}
+
+static void swizzlePotFullLevel(uint8_t *dst, const uint8_t *src, uint32_t w, uint32_t h,
+                                uint32_t bpp, bool rgb24, uint32_t align)
+{
+    uint32_t src_row   = w * (rgb24 ? 3u : bpp);
+    uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
+    if (w >= 4u && h >= 4u) {
+        if (rgb24)         { swizzleBlock4x4_RGB24(dst, src, w, h, src_pitch); return; }
+        else if (bpp == 4u){ swizzleBlock4x4_32(dst, src, w, h, src_pitch);    return; }
+        else if (bpp == 2u){ swizzleBlock4x4_16(dst, src, w, h, src_pitch);    return; }
+        else if (bpp == 1u){ swizzleBlock4x4_8(dst, src, w, h, src_pitch);     return; }
+    }
+    uint32_t tex_bytes = w * h * bpp;
+    if (tex_bytes <= 64u) {
+        uint8_t tiny[64];
+        copyRowsToSwizzled(tiny, w, h, 0u, 0u, src, w, h, bpp, rgb24, align);
+        memcpy(dst, tiny, tex_bytes);
+    } else {
+        copyRowsToSwizzled(dst, w, h, 0u, 0u, src, w, h, bpp, rgb24, align);
+    }
 }
 
 void glTexImage2D(GLenum target, GLint level, GLint internalformat,
@@ -871,12 +1013,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
             }
             uint8_t *dst = (uint8_t *)t->data + (size_t)cube_face * t->cube_face_stride;
             if (pixels) {
-                uint32_t align     = (uint32_t)g_vren.st.unpack_align;
-                uint32_t src_row   = w * (rgb24 ? 3u : bpp);
-                uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
-                if (!rgb24 && bpp == 2u && w >= 4u)      swizzleBlock4x4_16(dst, (const uint8_t *)pixels, w, h, src_pitch);
-                else if (!rgb24 && bpp == 4u && w >= 4u) swizzleBlock4x4_32(dst, (const uint8_t *)pixels, w, h, src_pitch);
-                else copyRowsToSwizzled(dst, w, h, 0u, 0u, (const uint8_t *)pixels, w, h, bpp, rgb24, align);
+                swizzlePotFullLevel(dst, (const uint8_t *)pixels, w, h, bpp, rgb24, (uint32_t)g_vren.st.unpack_align);
             } else {
                 memset(dst, 0, w * h * bpp);
             }
@@ -905,12 +1042,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         uint32_t off = calcSwizzledMipOffset(t->width, t->height, t->bpp, 0u, (uint32_t)level);
         uint8_t *dst = (uint8_t *)t->data + (size_t)cube_face * t->cube_face_stride + off;
         if (pixels) {
-            uint32_t align     = (uint32_t)g_vren.st.unpack_align;
-            uint32_t src_row   = w * (rgb24 ? 3u : bpp);
-            uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
-            if (!rgb24 && bpp == 2u && w >= 4u)      swizzleBlock4x4_16(dst, (const uint8_t *)pixels, w, h, src_pitch);
-            else if (!rgb24 && bpp == 4u && w >= 4u) swizzleBlock4x4_32(dst, (const uint8_t *)pixels, w, h, src_pitch);
-            else copyRowsToSwizzled(dst, w, h, 0u, 0u, (const uint8_t *)pixels, w, h, bpp, rgb24, align);
+            swizzlePotFullLevel(dst, (const uint8_t *)pixels, w, h, bpp, rgb24, (uint32_t)g_vren.st.unpack_align);
         } else {
             memset(dst, 0, w * h * bpp);
         }
@@ -940,16 +1072,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
         uint32_t off = calcSwizzledMipOffset(t->width, t->height, t->bpp, 0u, (uint32_t)level);
         uint8_t *dst = (uint8_t *)t->data + off;
         if (pixels) {
-            uint32_t align     = (uint32_t)g_vren.st.unpack_align;
-            uint32_t src_row   = w * (rgb24 ? 3u : bpp);
-            uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
-            if (!rgb24 && bpp == 2u && w >= 4u && h >= 4u) {
-                swizzleBlock4x4_16(dst, (const uint8_t *)pixels, w, h, src_pitch);
-            } else if (!rgb24 && bpp == 4u && w >= 4u && h >= 4u) {
-                swizzleBlock4x4_32(dst, (const uint8_t *)pixels, w, h, src_pitch);
-            } else {
-                copyRowsToSwizzled(dst, w, h, 0u, 0u, (const uint8_t *)pixels, w, h, bpp, rgb24, align);
-            }
+            swizzlePotFullLevel(dst, (const uint8_t *)pixels, w, h, bpp, rgb24, (uint32_t)g_vren.st.unpack_align);
         } else {
             memset(dst, 0, w * h * bpp);
         }
@@ -994,28 +1117,8 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat,
 
     if (pixels) {
         if (use_swizzle) {
-            uint32_t align     = (uint32_t)g_vren.st.unpack_align;
-            uint32_t src_row   = w * (rgb24 ? 3u : bpp);
-            uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
-            if (!rgb24 && bpp == 2u && w >= 4u && h >= 4u) {
-                swizzleBlock4x4_16((uint8_t *)gpu_mem, (const uint8_t *)pixels, w, h, src_pitch);
-            } else if (!rgb24 && bpp == 4u && w >= 4u && h >= 4u) {
-                swizzleBlock4x4_32((uint8_t *)gpu_mem, (const uint8_t *)pixels, w, h, src_pitch);
-            } else {
-                uint32_t tex_bytes = w * h * bpp;
-                if (tex_bytes <= (4u << 20) && tex_bytes > g_swiz_tmp_cap) {
-                    uint8_t *nb = (uint8_t *)realloc(g_swiz_tmp, tex_bytes);
-                    if (nb) { g_swiz_tmp = nb; g_swiz_tmp_cap = tex_bytes; }
-                }
-                if (g_swiz_tmp && tex_bytes <= g_swiz_tmp_cap) {
-                    copyRowsToSwizzled(g_swiz_tmp, w, h, 0u, 0u,
-                                       (const uint8_t *)pixels, w, h, bpp, rgb24, align);
-                    memcpy(gpu_mem, g_swiz_tmp, tex_bytes);
-                } else {
-                    copyRowsToSwizzled((uint8_t *)gpu_mem, w, h, 0u, 0u,
-                                       (const uint8_t *)pixels, w, h, bpp, rgb24, align);
-                }
-            }
+            swizzlePotFullLevel((uint8_t *)gpu_mem, (const uint8_t *)pixels,
+                                w, h, bpp, rgb24, (uint32_t)g_vren.st.unpack_align);
         } else {
             copyRowsToTex((uint8_t *)gpu_mem, stride_px * bpp,
                           (const uint8_t *)pixels, w, h, bpp, rgb24, (uint32_t)g_vren.st.unpack_align);
@@ -1081,6 +1184,42 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
         return;
     }
 
+    uint32_t eff_align = (uint32_t)g_vren.st.unpack_align;
+    uint8_t *rb_tmp    = NULL;
+    if (bpp == 4u) {
+        bool tex_bgra = (t->gxm_fmt == SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB ||
+                         t->gxm_fmt == SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1RGB);
+        bool src_bgra = (format == GL_BGRA_EXT);
+        if (!rgb24 && tex_bgra != src_bgra) {
+            uint32_t w = (uint32_t)width, h = (uint32_t)height;
+            uint32_t src_row   = w * 4u;
+            uint32_t src_pitch = (eff_align > 1u) ? VREN_ALIGN_UP(src_row, eff_align) : src_row;
+            rb_tmp = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
+            if (rb_tmp) {
+                for (uint32_t ry = 0u; ry < h; ++ry) {
+                    const uint8_t *sr = (const uint8_t *)pixels + (size_t)ry * src_pitch;
+                    uint8_t       *dr = rb_tmp + (size_t)ry * w * 4u;
+                    uint32_t rx = 0u;
+                    for (; rx + 8u <= w; rx += 8u) {
+                        uint8x8x4_t p = vld4_u8(sr + rx * 4u);
+                        uint8x8_t tr  = p.val[0];
+                        p.val[0]      = p.val[2];
+                        p.val[2]      = tr;
+                        vst4_u8(dr + rx * 4u, p);
+                    }
+                    for (; rx < w; ++rx) {
+                        dr[rx * 4u + 0u] = sr[rx * 4u + 2u];
+                        dr[rx * 4u + 1u] = sr[rx * 4u + 1u];
+                        dr[rx * 4u + 2u] = sr[rx * 4u + 0u];
+                        dr[rx * 4u + 3u] = sr[rx * 4u + 3u];
+                    }
+                }
+                pixels    = rb_tmp;
+                eff_align = 1u;
+            }
+        }
+    }
+
     bool is_full_update = (xoffset == 0 && yoffset == 0 &&
                            (uint32_t)width == t->width && (uint32_t)height == t->height);
     bool will_demote_pot = (t->is_swizzled && !t->is_fbo_target && t->mip_count <= 1u &&
@@ -1125,9 +1264,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
     }
 
     if (t->is_swizzled) {
-        uint32_t align = (uint32_t)g_vren.st.unpack_align;
-        uint32_t src_row = (uint32_t)width * (rgb24 ? 3u : bpp);
-        uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
+        uint32_t align = eff_align;
         /* Full-texture dynamic update on a single-level 8-px aligned POT texture: demote once to
          * linear layout into a fresh GPU buffer (defer-freeing the old swizzled buffer so in-flight
          * draws in the same frame cannot sample linear bytes as Morton-swizzled). */
@@ -1152,14 +1289,11 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                 vrenTextureApplyParams(t);
             } else {
                 if (new_mem) vrenFree(new_mem);
-                if (bpp == 2u) swizzleBlock4x4_16((uint8_t *)t->data, (const uint8_t *)pixels, t->width, t->height, src_pitch);
-                else           swizzleBlock4x4_32((uint8_t *)t->data, (const uint8_t *)pixels, t->width, t->height, src_pitch);
+                swizzlePotFullLevel((uint8_t *)t->data, (const uint8_t *)pixels, t->width, t->height, bpp, false, align);
             }
-        } else if (!rgb24 && xoffset == 0 && yoffset == 0 &&
-            (uint32_t)width == t->width && (uint32_t)height == t->height &&
-            t->width >= 4u && t->height >= 4u && (bpp == 2u || bpp == 4u)) {
-            if (bpp == 2u) swizzleBlock4x4_16((uint8_t *)t->data, (const uint8_t *)pixels, t->width, t->height, src_pitch);
-            else           swizzleBlock4x4_32((uint8_t *)t->data, (const uint8_t *)pixels, t->width, t->height, src_pitch);
+        } else if (xoffset == 0 && yoffset == 0 &&
+                   (uint32_t)width == t->width && (uint32_t)height == t->height) {
+            swizzlePotFullLevel((uint8_t *)t->data, (const uint8_t *)pixels, t->width, t->height, bpp, rgb24, align);
         } else {
             copyRowsToSwizzled((uint8_t *)t->data, t->width, t->height,
                                (uint32_t)xoffset, (uint32_t)yoffset,
@@ -1167,7 +1301,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                                bpp, rgb24, align);
         }
     } else if (t->is_tiled_fbo && t->bpp == 4u) {
-        uint32_t align     = (uint32_t)g_vren.st.unpack_align;
+        uint32_t align     = eff_align;
         uint32_t src_bpp   = rgb24 ? 3u : 4u;
         uint32_t src_row   = (uint32_t)width * src_bpp;
         uint32_t src_pitch = (align > 1u) ? VREN_ALIGN_UP(src_row, align) : src_row;
@@ -1196,8 +1330,9 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
         uint32_t dst_stride = t->stride_px * t->bpp;
         uint8_t *dst = (uint8_t *)t->data + (size_t)yoffset * dst_stride + (size_t)xoffset * t->bpp;
         copyRowsToTex(dst, dst_stride, (const uint8_t *)pixels,
-                      (uint32_t)width, (uint32_t)height, bpp, rgb24, (uint32_t)g_vren.st.unpack_align);
+                      (uint32_t)width, (uint32_t)height, bpp, rgb24, eff_align);
     }
+    free(rb_tmp);
     __sync_synchronize();
 }
 
@@ -1212,7 +1347,8 @@ static uint32_t nextPow2(uint32_t v) {
     return v + 1u;
 }
 
-/* Swizzle linear 4x4 BC1/BC2/BC3 blocks (bw x bh) into SGX543 Morton order (pbw x pbh) */
+/* Swizzle linear 4x4 BC1/BC2/BC3/ETC1 blocks (bw x bh) directly into SGX543 Morton order (pbw x pbh)
+ * using 2x2 block NEON bursts (32B / 64B contiguous writes, zero staging allocation). */
 static void swizzleBlocksBC(uint8_t *dst, uint32_t pbw, uint32_t pbh,
                             const uint8_t *src, uint32_t bw, uint32_t bh, uint32_t block_bytes)
 {
@@ -1237,7 +1373,29 @@ static void swizzleBlocksBC(uint8_t *dst, uint32_t pbw, uint32_t pbh,
     }
 
     if (block_bytes == 8u) {
-        for (uint32_t by = 0; by < bh; ++by) {
+        uint32_t by = 0u;
+        for (; by + 2u <= bh; by += 2u) {
+            uint32_t y_off0 = mortonSpread16(by & mask) | ((pbh > pbw) ? ((by >> k) << shift2) : 0u);
+            const uint8_t *srow0 = src + (size_t)by * bw * 8u;
+            const uint8_t *srow1 = srow0 + (size_t)bw * 8u;
+            uint32_t bx = 0u;
+            for (; bx + 2u <= bw; bx += 2u) {
+                uint8_t *out = dst + (size_t)(y_off0 | x_lut[bx]) * 8u;
+                uint8x8_t b00 = vld1_u8(srow0 + (size_t)bx * 8u);
+                uint8x8_t b01 = vld1_u8(srow1 + (size_t)bx * 8u);
+                uint8x8_t b10 = vld1_u8(srow0 + (size_t)(bx + 1u) * 8u);
+                uint8x8_t b11 = vld1_u8(srow1 + (size_t)(bx + 1u) * 8u);
+                vst1q_u8(out +  0u, vcombine_u8(b00, b01));
+                vst1q_u8(out + 16u, vcombine_u8(b10, b11));
+            }
+            if (bx < bw) {
+                uint8_t *out = dst + (size_t)(y_off0 | x_lut[bx]) * 8u;
+                uint8x8_t b00 = vld1_u8(srow0 + (size_t)bx * 8u);
+                uint8x8_t b01 = vld1_u8(srow1 + (size_t)bx * 8u);
+                vst1q_u8(out, vcombine_u8(b00, b01));
+            }
+        }
+        for (; by < bh; ++by) {
             uint32_t y_off = mortonSpread16(by & mask) | ((pbh > pbw) ? ((by >> k) << shift2) : 0u);
             const uint8_t *srow = src + (size_t)by * bw * 8u;
             for (uint32_t bx = 0; bx < bw; ++bx) {
@@ -1245,7 +1403,30 @@ static void swizzleBlocksBC(uint8_t *dst, uint32_t pbw, uint32_t pbh,
             }
         }
     } else {
-        for (uint32_t by = 0; by < bh; ++by) {
+        uint32_t by = 0u;
+        for (; by + 2u <= bh; by += 2u) {
+            uint32_t y_off0 = mortonSpread16(by & mask) | ((pbh > pbw) ? ((by >> k) << shift2) : 0u);
+            const uint8_t *srow0 = src + (size_t)by * bw * 16u;
+            const uint8_t *srow1 = srow0 + (size_t)bw * 16u;
+            uint32_t bx = 0u;
+            for (; bx + 2u <= bw; bx += 2u) {
+                uint8_t *out = dst + (size_t)(y_off0 | x_lut[bx]) * 16u;
+                uint8x16_t b00 = vld1q_u8(srow0 + (size_t)bx * 16u);
+                uint8x16_t b01 = vld1q_u8(srow1 + (size_t)bx * 16u);
+                uint8x16_t b10 = vld1q_u8(srow0 + (size_t)(bx + 1u) * 16u);
+                uint8x16_t b11 = vld1q_u8(srow1 + (size_t)(bx + 1u) * 16u);
+                vst1q_u8(out +  0u, b00);
+                vst1q_u8(out + 16u, b01);
+                vst1q_u8(out + 32u, b10);
+                vst1q_u8(out + 48u, b11);
+            }
+            if (bx < bw) {
+                uint8_t *out = dst + (size_t)(y_off0 | x_lut[bx]) * 16u;
+                vst1q_u8(out +  0u, vld1q_u8(srow0 + (size_t)bx * 16u));
+                vst1q_u8(out + 16u, vld1q_u8(srow1 + (size_t)bx * 16u));
+            }
+        }
+        for (; by < bh; ++by) {
             uint32_t y_off = mortonSpread16(by & mask) | ((pbh > pbw) ? ((by >> k) << shift2) : 0u);
             const uint8_t *srow = src + (size_t)by * bw * 16u;
             for (uint32_t bx = 0; bx < bw; ++bx) {
@@ -1841,18 +2022,8 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
     }
 
     if (data) {
-        if (alloc_bytes <= (4u << 20) && alloc_bytes > g_swiz_tmp_cap) {
-            uint8_t *nb = (uint8_t *)realloc(g_swiz_tmp, alloc_bytes);
-            if (nb) { g_swiz_tmp = nb; g_swiz_tmp_cap = alloc_bytes; }
-        }
-        if (g_swiz_tmp && alloc_bytes <= g_swiz_tmp_cap) {
-            if (!pot) memset(g_swiz_tmp, 0, alloc_bytes);
-            swizzleBlocksBC(g_swiz_tmp, pbw, pbh, (const uint8_t *)data, bw, bh, block_bytes);
-            memcpy(gpu_mem, g_swiz_tmp, alloc_bytes);
-        } else {
-            if (!pot) memset(gpu_mem, 0, alloc_bytes);
-            swizzleBlocksBC((uint8_t *)gpu_mem, pbw, pbh, (const uint8_t *)data, bw, bh, block_bytes);
-        }
+        if (!pot) memset(gpu_mem, 0, alloc_bytes);
+        swizzleBlocksBC((uint8_t *)gpu_mem, pbw, pbh, (const uint8_t *)data, bw, bh, block_bytes);
     } else {
         memset(gpu_mem, 0, alloc_bytes);
     }
